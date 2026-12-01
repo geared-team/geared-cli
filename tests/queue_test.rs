@@ -1,0 +1,1029 @@
+use geared::{
+    config_fingerprint, installed_skills, keep, next_wait, outcome, queue_event, queued, repo_name,
+    request, status, sync, HookOptions, Sent, SyncOptions, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES,
+    MAX_NAMES, MAX_SKILLS, MAX_SKILL_NAME,
+};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+fn temp_home(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("geared-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A port with nothing on it: bind a listener, read its port, close it.
+/// A connection to it is refused, as with a server that is down.
+fn closed_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+fn fast() -> SyncOptions {
+    SyncOptions {
+        budget: Duration::from_millis(300),
+        first_wait: Duration::from_millis(20),
+        max_wait: Duration::from_millis(40),
+        timeout: Duration::from_secs(2),
+    }
+}
+
+fn event(command: &str) -> String {
+    json!({
+        "session_id": "s1",
+        "hook_event_name": "PostToolUse",
+        "tool_use_id": "toolu_1",
+        "cwd": std::env::temp_dir(),
+        "tool_input": { "command": command },
+        "tool_response": { "stdout": "[main a07bb86] x" }
+    })
+    .to_string()
+}
+
+fn opts(server: &str) -> HookOptions {
+    HookOptions {
+        agent: "claude_code".into(),
+        server: server.into(),
+        team: Some("platform".into()),
+        token: Some("gt_abc".into()),
+        // A home folder that does not exist, so the tests never read the
+        // settings of the person who runs them.
+        user_home: std::env::temp_dir().join("geared-test-no-home"),
+    }
+}
+
+fn entry(path: &PathBuf) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn commits_and_pull_requests_keep_only_the_sha_and_the_urls() {
+    assert_eq!(keep("not json"), None);
+
+    // A root commit of Claude Code: the command, the message and the file
+    // list stay on the machine.
+    assert_eq!(
+        keep(&fixture("PostToolUse", 0)).unwrap(),
+        json!({
+            "session_id": "s1", "hook_event_name": "PostToolUse", "prompt_id": "p15",
+            "permission_mode": "default", "tool_use_id": "toolu_16", "tool_name": "Bash",
+            "commit_sha": "a07bb86"
+        })
+    );
+    assert_eq!(
+        keep(&fixture("PostToolUse", 1)).unwrap(),
+        json!({
+            "session_id": "s1", "hook_event_name": "PostToolUse", "prompt_id": "p15",
+            "permission_mode": "default", "tool_use_id": "toolu_17", "tool_name": "Bash",
+            "pr_urls": ["https://github.com/acme/shop/pull/7"]
+        })
+    );
+
+    // Codex sends the command as a list, with `git -C <folder>`.
+    let codex = keep(&fixture_of("codex", "PostToolUse", 0)).unwrap();
+    assert_eq!(codex["commit_sha"], "b07bb86e9");
+    assert_eq!(codex["tool_use_id"], "call_3");
+
+    // Cursor sends the command and the output at the top level, and a
+    // generation ID in place of a tool call ID.
+    let cursor = keep(&fixture_of("cursor", "afterShellExecution", 0)).unwrap();
+    assert_eq!(
+        cursor["pr_urls"],
+        json!(["https://github.com/acme/shop/pull/8"])
+    );
+    assert_eq!(cursor["generation_id"], "g2");
+    assert!(cursor.get("output").is_none() && cursor.get("command").is_none());
+
+    // A commit that failed has no SHA line, so only the IDs go.
+    let failed = json!({ "session_id": "s1", "hook_event_name": "PostToolUse", "tool_use_id": "t9", "tool_input": { "command": "git commit -m x" }, "tool_response": { "stdout": "nothing to commit, working tree clean" } });
+    assert_eq!(
+        keep(&failed.to_string()).unwrap(),
+        json!({ "session_id": "s1", "hook_event_name": "PostToolUse", "tool_use_id": "t9" })
+    );
+
+    // A SHA in the output of a command that is not a commit is not kept,
+    // and a URL counts only after gh pr create.
+    let log = keep(&event("git log --grep commit")).unwrap();
+    assert!(log.get("commit_sha").is_none());
+    let view = json!({ "session_id": "s1", "hook_event_name": "PostToolUse", "tool_input": { "command": "gh pr view 7" }, "tool_response": "https://github.com/acme/shop/pull/7" });
+    assert!(keep(&view.to_string()).unwrap().get("pr_urls").is_none());
+
+    // Any other command keeps only the tool name and sizes.
+    let mut cat: Value = serde_json::from_str(&event("cat secrets.txt")).unwrap();
+    cat["tool_name"] = "Bash".into();
+    let other = keep(&cat.to_string()).unwrap();
+    assert_eq!(other["tool_name"], "Bash");
+    assert_eq!(other["tool_use_id"], "toolu_1");
+    assert_eq!(
+        other["tool_result_bytes"],
+        cat["tool_response"].to_string().len()
+    );
+    assert!(!other.to_string().contains("secrets"));
+    assert!(!other.to_string().contains("a07bb86"));
+
+    let ls = json!({ "conversation_id": "c1", "hook_event_name": "afterShellExecution", "command": "ls", "output": "secret" });
+    let kept = keep(&ls.to_string()).unwrap();
+    assert_eq!(kept["tool_result_bytes"], 6);
+    assert!(!kept.to_string().contains("secret"));
+}
+
+#[test]
+fn commit_and_pull_request_rules_match_the_server() {
+    use geared::{commit_command, commit_sha, pr_command, pr_urls};
+
+    assert!(commit_command("/usr/bin/git commit -m x"));
+    assert!(commit_command("cd a && git -C ../b commit"));
+    assert!(!commit_command("legit commit"));
+    assert!(!commit_command("git commitment"));
+    assert!(!commit_command("git log --grep commit"));
+    assert!(pr_command("gh pr create --fill"));
+    assert!(!pr_command("gh pr view 7"));
+    assert!(!pr_command("gh pr created"));
+
+    assert_eq!(commit_sha("[main a07bb86] x"), Some("a07bb86".into()));
+    assert_eq!(
+        commit_sha("x\n[detached HEAD 0123456789abcdef] y"),
+        Some("0123456789abcdef".into())
+    );
+    // 6 digits, capitals or a SHA that is not the last word are no SHA.
+    assert_eq!(commit_sha("[main a07bb8] x"), None);
+    assert_eq!(commit_sha("[main A07BB86] x"), None);
+    assert_eq!(commit_sha("[a07bb86 main] x"), None);
+    assert_eq!(commit_sha(" [main a07bb86] x"), None);
+
+    assert_eq!(
+        pr_urls("https://github.com/a-b/c.d/pull/12).\nhttps://github.com/a-b/c.d/pull/12 https://github.com/x/y/pulls"),
+        ["https://github.com/a-b/c.d/pull/12"]
+    );
+}
+
+/// Hook events of each agent, with neutral IDs, paths and text. The first 10
+/// lines of the Claude Code file are real Claude Code 2.1 events. The other
+/// lines follow the payloads in the documentation of each agent. Every free-text field holds the word
+/// "secret".
+const FIXTURES: [(&str, &str); 4] = [
+    (
+        "claude_code",
+        include_str!("fixtures/claude_code_hooks.jsonl"),
+    ),
+    ("codex", include_str!("fixtures/codex_hooks.jsonl")),
+    ("cursor", include_str!("fixtures/cursor_hooks.jsonl")),
+    ("gemini_cli", include_str!("fixtures/gemini_hooks.jsonl")),
+];
+
+fn fixture_of(agent: &str, hook: &str, nth: usize) -> String {
+    let (_, lines) = FIXTURES.iter().find(|(a, _)| *a == agent).unwrap();
+    lines
+        .lines()
+        .filter(|l| l.contains(&format!("\"hook_event_name\": \"{hook}\"")))
+        .nth(nth)
+        .unwrap()
+        .to_string()
+}
+
+fn fixture(hook: &str, nth: usize) -> String {
+    fixture_of("claude_code", hook, nth)
+}
+
+fn prompt(text: &str) -> Value {
+    let event =
+        json!({ "session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": text });
+    keep(&event.to_string()).unwrap()
+}
+
+#[test]
+fn prompts_keep_their_length_origin_and_features_but_not_their_text() {
+    let human = keep(&fixture("UserPromptSubmit", 0)).unwrap();
+    assert_eq!(
+        human,
+        json!({
+            "session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt_id": "p2",
+            "permission_mode": "auto", "prompt_length": 19, "prompt_origin": "human",
+            "own_length": "1-19", "paste_ratio": "none", "paste_estimated": true,
+            "structure": [], "ack": "none"
+        })
+    );
+
+    let origin = |input: String| keep(&input).unwrap()["prompt_origin"].clone();
+    assert_eq!(origin(fixture("UserPromptSubmit", 1)), "agent");
+    assert_eq!(origin(fixture("UserPromptSubmit", 2)), "cross_session");
+    assert_eq!(
+        prompt("\n <task-notification>done</task-notification>")["prompt_origin"],
+        "task"
+    );
+
+    // Own text of 21 characters and a pasted Python trace. The marker lines
+    // are neither own text nor paste.
+    let paste = keep(&fixture("UserPromptSubmit", 3)).unwrap();
+    assert_eq!(paste["own_length"], "20-99");
+    assert_eq!(paste["paste_ratio"], "high");
+    assert_eq!(paste["paste_estimated"], false);
+    assert_eq!(paste["structure"], json!(["stack_trace", "file_path"]));
+    assert_eq!(paste["ack"], "none");
+
+    let plan = keep(&fixture("UserPromptSubmit", 4)).unwrap();
+    assert_eq!(
+        (plan["ack"].as_str(), plan["permission_mode"].as_str()),
+        (Some("continue"), Some("plan"))
+    );
+
+    // Codex keeps its turn ID, Cursor its generation ID.
+    let codex = keep(&fixture_of("codex", "UserPromptSubmit", 0)).unwrap();
+    assert_eq!(
+        (codex["ack"].as_str(), codex["turn_id"].as_str()),
+        (Some("approve"), Some("t1"))
+    );
+    let gemini = keep(&fixture_of("gemini_cli", "BeforeAgent", 0)).unwrap();
+    assert_eq!(gemini["ack"], "continue");
+
+    // Cursor marks no pastes: 12 lines of a log count as a paste, as an
+    // estimate. The attachments stay on the machine.
+    let cursor = keep(&fixture_of("cursor", "beforeSubmitPrompt", 0)).unwrap();
+    assert_eq!(cursor["paste_ratio"], "high");
+    assert_eq!(cursor["paste_estimated"], true);
+    assert_eq!(cursor["generation_id"], "g1");
+    assert!(cursor.get("attachments").is_none());
+}
+
+#[test]
+fn prompt_features_follow_fixed_rules() {
+    // Characters, not UTF-8 bytes.
+    assert_eq!(prompt("Grüße aus 東京")["prompt_length"], 12);
+    assert_eq!(prompt(&"é".repeat(19))["own_length"], "1-19");
+    assert_eq!(prompt(&"é".repeat(20))["own_length"], "20-99");
+    assert_eq!(prompt(&"a".repeat(2000))["own_length"], "2000+");
+
+    // A paste with no own text, and a small paste in a long own text.
+    let only = prompt("<pasted_content id=\"1\">\nsome output\n</pasted_content id=\"1\">");
+    assert_eq!(
+        (only["own_length"].as_str(), only["paste_ratio"].as_str()),
+        (Some("0"), Some("high"))
+    );
+    let small = prompt(&format!(
+        "{}\n<pasted_content id=\"2\">\nok\n</pasted_content id=\"2\">",
+        "a".repeat(40)
+    ));
+    assert_eq!(small["paste_ratio"], "low");
+
+    // 12 lines without markers are an estimated paste, and all characters
+    // are own text. The turn class tests of the Geared server use these
+    // values.
+    let long = prompt(&format!(
+        "Traceback (most recent call last):\n{}",
+        "  line of text\n".repeat(11)
+    ));
+    assert_eq!(
+        json!([
+            long["own_length"],
+            long["paste_ratio"],
+            long["paste_estimated"],
+            long["structure"]
+        ]),
+        json!(["100-499", "high", true, ["stack_trace"]])
+    );
+
+    let structure = |text: &str| prompt(text)["structure"].clone();
+    assert_eq!(structure("```\nlet x = 1;\n```"), json!(["code_block"]));
+    assert_eq!(
+        structure("--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@"),
+        json!(["diff", "file_path"])
+    );
+    assert_eq!(structure("see https://example.com/a.html"), json!(["url"]));
+    assert_eq!(structure("edit ./src/main.rs"), json!(["file_path"]));
+    assert_eq!(structure("cat /etc/hosts"), json!(["file_path"]));
+    assert_eq!(structure("/deploy staging"), json!([]));
+    assert_eq!(
+        structure("TypeError: x\n    at f (app.js:10:5)\n    at g (app.js:20:1)"),
+        json!(["stack_trace"])
+    );
+    // Prose with a time or a slash is not a trace or a path.
+    assert_eq!(structure("meet at 10:30, and/or later"), json!([]));
+
+    let ack = |text: &str| prompt(text)["ack"].clone();
+    assert_eq!(ack("OK, please."), "approve");
+    assert_eq!(ack("Try again!"), "retry");
+    assert_eq!(ack("it doesn't work"), "none");
+    assert_eq!(ack("Doesn’t work"), "retry");
+    assert_eq!(ack("continue with the parser"), "none");
+}
+
+#[test]
+fn other_events_keep_only_the_whitelist_and_counts() {
+    // The Stop event has the last message, the transcript and two tasks.
+    assert_eq!(
+        keep(&fixture("Stop", 0)).unwrap(),
+        json!({ "session_id": "s1", "hook_event_name": "Stop", "prompt_id": "p2", "permission_mode": "auto", "background_tasks": 2, "session_crons": 0, "ended_with_question": false })
+    );
+    // The last message ends with a question in bold. The cron prompt stays.
+    let question = keep(&fixture("Stop", 2)).unwrap();
+    assert_eq!(question["ended_with_question"], true);
+    assert_eq!(question["session_crons"], 1);
+    assert_eq!(
+        keep(&fixture("SubagentStop", 1)).unwrap(),
+        json!({ "session_id": "s1", "hook_event_name": "SubagentStop", "prompt_id": "p7", "agent_id": "a8", "agent_type": "", "permission_mode": "auto", "background_tasks": 0, "session_crons": 0 })
+    );
+
+    // An event name and a field that the client does not know.
+    let unknown = json!({ "session_id": "s1", "hook_event_name": "TeamMessage", "body": "secret", "model": "m", "tool_use_id": "t1" });
+    assert_eq!(
+        keep(&unknown.to_string()).unwrap(),
+        json!({ "session_id": "s1", "hook_event_name": "TeamMessage", "model": "m" })
+    );
+
+    // The OpenCode usage event keeps its tokens and cost.
+    let usage = json!({ "session_id": "s1", "hook_event_name": "Usage", "message_id": "m1", "tokens": { "input": 5 }, "cost": 0.1 });
+    let kept = keep(&usage.to_string()).unwrap();
+    assert_eq!(kept["tokens"], usage["tokens"]);
+    assert_eq!(kept["cost"], 0.1);
+}
+
+#[test]
+fn waits_interrupts_and_session_ends_keep_fixed_values() {
+    let kept = |agent: &str, hook: &str| keep(&fixture_of(agent, hook, 0)).unwrap();
+    let base = json!({ "session_id": "s1", "prompt_id": "p12", "permission_mode": "default" });
+    let with = |extra: Value| {
+        let mut v = base.clone();
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+
+    assert_eq!(
+        kept("claude_code", "Notification"),
+        json!({ "session_id": "s1", "hook_event_name": "Notification", "prompt_id": "p7", "notification_type": "idle_prompt" })
+    );
+    assert_eq!(
+        keep(&fixture("Notification", 1)).unwrap(),
+        with(
+            json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt" })
+        )
+    );
+    assert_eq!(
+        kept("claude_code", "PermissionRequest"),
+        with(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash" }))
+    );
+    assert_eq!(
+        kept("claude_code", "PostToolUseFailure"),
+        with(
+            json!({ "hook_event_name": "PostToolUseFailure", "tool_use_id": "toolu_13", "tool_name": "Bash", "is_interrupt": true })
+        )
+    );
+    assert_eq!(
+        kept("claude_code", "SessionEnd"),
+        json!({ "session_id": "s1", "hook_event_name": "SessionEnd" })
+    );
+
+    assert_eq!(
+        kept("codex", "Interrupt"),
+        json!({ "session_id": "c-s1", "hook_event_name": "Interrupt", "turn_id": "t1", "permission_mode": "default", "model": "gpt-5.5" })
+    );
+    // Codex documents no last message on Stop.
+    assert!(kept("codex", "Stop").get("ended_with_question").is_none());
+
+    let stop = kept("cursor", "stop");
+    assert_eq!(
+        (stop["status"].as_str(), stop["generation_id"].as_str()),
+        (Some("aborted"), Some("g1"))
+    );
+    assert_eq!(
+        kept("cursor", "afterAgentResponse")["ended_with_question"],
+        false
+    );
+    assert_eq!(kept("cursor", "postToolUseFailure")["is_interrupt"], true);
+    // A Cursor session end keeps the background flag, and no reason text,
+    // status or error message.
+    let end = kept("cursor", "sessionEnd");
+    assert_eq!(end["is_background_agent"], false);
+    for field in ["reason", "final_status", "error_message", "duration_ms"] {
+        assert!(end.get(field).is_none(), "{field}");
+    }
+    assert_eq!(
+        kept("gemini_cli", "AfterAgent")["ended_with_question"],
+        true
+    );
+    assert_eq!(
+        kept("gemini_cli", "Notification")["notification_type"],
+        "ToolPermission"
+    );
+
+    // A value outside the known list of a field becomes `other`.
+    let odd = json!({ "session_id": "s1", "hook_event_name": "Notification", "notification_type": "secret text", "permission_mode": "secret" });
+    assert_eq!(
+        keep(&odd.to_string()).unwrap(),
+        json!({ "session_id": "s1", "hook_event_name": "Notification", "notification_type": "other", "permission_mode": "other" })
+    );
+}
+
+#[test]
+fn no_fixture_sends_text_or_paths() {
+    for (agent, lines) in FIXTURES {
+        for line in lines.lines() {
+            let kept = keep(line).unwrap().to_string();
+            assert!(
+                !kept.contains("secret") && !kept.contains("/home/dev"),
+                "{agent}: {kept}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decides_from_the_answer_of_the_server() {
+    assert_eq!(outcome(Ok(200)), Sent::Accepted);
+    for code in [500, 502, 503, 429] {
+        assert_eq!(outcome(Ok(code)), Sent::Retry(format!("HTTP {code}")));
+    }
+    for code in [400, 401, 404, 422] {
+        assert_eq!(outcome(Ok(code)), Sent::Rejected(format!("HTTP {code}")));
+    }
+    let refused = "Connection refused".to_string();
+    assert_eq!(outcome(Err(refused.clone())), Sent::Retry(refused));
+}
+
+#[test]
+fn doubles_the_wait_after_each_failure_up_to_the_maximum() {
+    let max = Duration::from_secs(60);
+    let mut wait = Duration::from_secs(1);
+    let mut waits = vec![];
+    for _ in 0..8 {
+        waits.push(wait.as_secs());
+        wait = next_wait(wait, max);
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+}
+
+#[test]
+fn queues_events_in_order_with_the_headers_of_the_request() {
+    let home = temp_home("order");
+    let a = queue_event(
+        &home,
+        &event("git commit -m a"),
+        &opts("http://geared:4000/"),
+    )
+    .unwrap()
+    .unwrap();
+    let b = queue_event(
+        &home,
+        &event("git commit -m b"),
+        &opts("http://geared:4000/"),
+    )
+    .unwrap()
+    .unwrap();
+    // A file that a crash left half written has the .tmp name, so sync skips it.
+    fs::write(home.join("queue").join("0-1.tmp"), "{\"half").unwrap();
+
+    assert_eq!(queued(&home), [a.clone(), b]);
+
+    let (url, headers, body) = request(&entry(&a));
+    assert_eq!(url, "http://geared:4000/v1/hooks");
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("content-type"), Some("application/json"));
+    assert_eq!(header("x-geared-agent"), Some("claude_code"));
+    assert_eq!(header("x-geared-team"), Some("platform"));
+    assert_eq!(header("authorization"), Some("Bearer gt_abc"));
+    // Unix milliseconds: 13 digits until the year 2286.
+    let time = header("x-geared-time").unwrap().parse::<u64>().unwrap();
+    assert!((1_700_000_000_000..10_000_000_000_000).contains(&time));
+    assert!(body.contains("\"tool_use_id\":\"toolu_1\""));
+}
+
+#[test]
+fn queues_session_starts_with_a_config_fingerprint() {
+    let home = temp_home("lifecycle");
+    let project = temp_home("project");
+    fs::write(project.join("CLAUDE.md"), "Use mix test.").unwrap();
+
+    let start = json!({ "session_id": "s1", "hook_event_name": "SessionStart", "cwd": project });
+    let path = queue_event(&home, &start.to_string(), &opts("http://x"))
+        .unwrap()
+        .unwrap();
+    let entry = entry(&path);
+    let hash = format!("{:016x}", geared::fnv1a(b"Use mix test."));
+    // The Geared server computes the same hash of the skill names of older
+    // clients.
+    assert_eq!(
+        format!("{:016x}", geared::fnv1a(b"deploy\nhello\nreview")),
+        "9611a64aa83a1d7a"
+    );
+    assert_eq!(entry["body"]["geared_config"]["CLAUDE.md"], hash);
+    assert!(!entry.to_string().contains("Use mix test."));
+    assert!(entry["body"].get("cwd").is_none());
+}
+
+fn skill(dir: &std::path::Path, folder: &str, text: &str) {
+    fs::create_dir_all(dir.join(folder)).unwrap();
+    fs::write(dir.join(folder).join("SKILL.md"), text).unwrap();
+}
+
+#[test]
+fn session_starts_send_the_names_and_scopes_of_the_installed_skills() {
+    let home = temp_home("skills-home");
+    let repo = temp_home("skills-repo");
+    let cwd = repo.join("packages/web");
+    fs::create_dir_all(&cwd).unwrap();
+    let project = cwd.join(".claude/skills");
+    skill(
+        &project,
+        "hello-dir",
+        "---\nname: \"hello\"\ndescription: Say hi.\n---\nSecret steps.",
+    );
+    skill(&project, "deploy", "No front matter. Secret steps.");
+    skill(
+        &repo.join(".claude/skills"),
+        "review",
+        "---\ndescription: Review.\n---\n",
+    );
+    fs::create_dir_all(project.join("notes")).unwrap();
+    fs::write(project.join("README.md"), "not a skill").unwrap();
+    skill(
+        &home.join(".claude/skills"),
+        "deploy",
+        "---\nname: deploy\n---\n",
+    );
+    // A folder above the repository is not a project skill.
+    skill(
+        &repo.parent().unwrap().join(".claude/skills"),
+        "outside",
+        "x",
+    );
+
+    let skills = installed_skills(&cwd, Some(&repo), &home);
+
+    assert_eq!(
+        Value::Array(skills.clone()),
+        json!([
+            { "name": "deploy", "scope": "personal" },
+            { "name": "deploy", "scope": "project", "body_bytes": 30 },
+            { "name": "hello", "scope": "project", "folder": "hello-dir", "description_bytes": 7, "body_bytes": 13 },
+            { "name": "review", "scope": "project", "description_bytes": 7 }
+        ])
+    );
+    let sent = Value::Array(skills).to_string();
+    assert!(!sent.contains("Secret"));
+    assert!(!sent.contains("Say hi"));
+    // A session in the home folder sends the personal skills once.
+    assert_eq!(
+        Value::Array(installed_skills(&home, None, &home)),
+        json!([{ "name": "deploy", "scope": "personal" }])
+    );
+    // Without a repository, only the folder of the session counts.
+    assert_eq!(
+        installed_skills(&cwd, None, &temp_home("skills-empty")).len(),
+        2
+    );
+}
+
+#[test]
+fn sends_the_length_in_bytes_of_each_skill_text() {
+    let home = temp_home("skills-bodies");
+    let dir = home.join(".claude/skills");
+    let long = "x".repeat(MAX_BODY_BYTES + 1);
+    let cases = [
+        (
+            "body",
+            "---\nname: body\n---\n\n# Hello\n\nSteps é.\n",
+            Some(18),
+        ),
+        ("no-front-matter", "Just steps.\n", Some(11)),
+        ("crlf", "---\r\nname: crlf\r\n---\r\nSteps.\r\n", Some(6)),
+        ("rules", "---\nname: rules\n---\nA\n---\nB\n", Some(7)),
+        ("empty", "---\nname: empty\n---\n  \n", None),
+        ("unclosed", "---\nname: unclosed\nSteps.\n", None),
+        ("capped", long.as_str(), Some(MAX_BODY_BYTES)),
+    ];
+    for (folder, text, _) in &cases {
+        skill(&dir, folder, text);
+    }
+
+    let skills = installed_skills(&temp_home("skills-bodies-cwd"), None, &home);
+
+    for (folder, _, bytes) in cases {
+        let sent = skills.iter().find(|s| s["name"] == folder).unwrap();
+        assert_eq!(
+            sent.get("body_bytes"),
+            bytes.map(|b| json!(b)).as_ref(),
+            "{folder}"
+        );
+    }
+    assert!(!Value::Array(skills).to_string().contains("Steps"));
+}
+
+#[test]
+fn sends_the_length_in_bytes_of_each_skill_description() {
+    let home = temp_home("skills-descriptions");
+    let dir = home.join(".claude/skills");
+    let long = format!("---\ndescription: {}\n---\n", "x".repeat(200_000));
+    let cases = [
+        ("plain", "---\ndescription: Say hi.\n---\n", Some(7)),
+        (
+            "comment",
+            "---\ndescription: Say hi. # note\n---\n",
+            Some(7),
+        ),
+        (
+            "plain-lines",
+            "---\ndescription: Say\n  hi.\nname: plain-lines\n---\n",
+            Some(7),
+        ),
+        ("single", "---\ndescription: 'It''s'\n---\n", Some(4)),
+        (
+            "double",
+            "---\ndescription: \"Say \\\"hi\\\"\" # note\n---\n",
+            Some(8),
+        ),
+        (
+            "folded",
+            "---\ndescription: >-\n  Say\n  hi.\n\n  Bye.\nname: folded\n---\n",
+            Some(12),
+        ),
+        (
+            "literal",
+            "---\ndescription: |\n  Say\n    hi.\n---\n",
+            Some(9),
+        ),
+        ("utf8", "---\ndescription: Café ✓\n---\n", Some(9)),
+        ("capped", long.as_str(), Some(MAX_DESCRIPTION_BYTES)),
+        ("no-front-matter", "description: Say hi.\n", None),
+        (
+            "no-description",
+            "---\nname: no-description\n---\ndescription: Say hi.\n",
+            None,
+        ),
+        (
+            "nested",
+            "---\nmetadata:\n  description: Say hi.\n---\n",
+            None,
+        ),
+        ("empty", "---\ndescription: ''\n---\n", None),
+    ];
+    for (folder, text, _) in &cases {
+        skill(&dir, folder, text);
+    }
+
+    let skills = installed_skills(&temp_home("skills-descriptions-cwd"), None, &home);
+
+    for (folder, _, bytes) in cases {
+        let sent = skills.iter().find(|s| s["name"] == folder).unwrap();
+        assert_eq!(
+            sent.get("description_bytes"),
+            bytes.map(|b| json!(b)).as_ref(),
+            "{folder}"
+        );
+    }
+}
+
+#[test]
+fn caps_the_number_of_skills_and_the_length_of_a_name() {
+    let home = temp_home("skills-caps");
+    let dir = home.join(".claude/skills");
+    for i in 0..MAX_SKILLS + 20 {
+        skill(&dir, &format!("skill-{i:03}"), "x");
+    }
+    skill(
+        &dir,
+        &"a".repeat(200),
+        &format!("---\nname: {}\u{7}\n---\n", "n".repeat(200)),
+    );
+
+    let skills = installed_skills(&temp_home("skills-caps-cwd"), None, &home);
+
+    assert_eq!(skills.len(), MAX_SKILLS);
+    assert_eq!(skills[0]["folder"], "a".repeat(MAX_SKILL_NAME));
+    assert_eq!(
+        skills[0]["name"].as_str().unwrap().chars().count(),
+        MAX_SKILL_NAME
+    );
+    assert_eq!(
+        skills[MAX_SKILLS - 1]["name"],
+        format!("skill-{:03}", MAX_SKILLS - 2)
+    );
+}
+
+fn write(path: PathBuf, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A home folder and a project with MCP servers, plugins and permission
+/// rules in each place that Claude Code reads. Every command, argument,
+/// environment value and rule holds the word "secret" or a name that the
+/// tests look for.
+fn toolset_home(name: &str) -> (PathBuf, PathBuf) {
+    let home = temp_home(&format!("{name}-home"));
+    let project = temp_home(&format!("{name}-project"));
+    let plugin = home.join(".claude/plugins/cache/tools/review-kit/1.0.0");
+    let server =
+        r#"{"command": "npx", "args": ["--token", "secret-arg"], "env": {"TOKEN": "secret-env"}}"#;
+    write(
+        home.join(".claude.json"),
+        &format!(
+            r#"{{"oauthAccount": {{"email": "secret@acme.dev"}}, "mcpServers": {{"linear": {server}}},
+               "projects": {{"{}": {{"mcpServers": {{"postgres": {server}}}}}}}}}"#,
+            project.display()
+        ),
+    );
+    write(
+        project.join(".mcp.json"),
+        &format!(r#"{{"mcpServers": {{"github": {server}, "linear": {server}}}}}"#),
+    );
+    write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions": {"allow": ["Bash(secret:*)", "Read"], "deny": ["Bash(rm:*)"]},
+           "env": {"API_KEY": "secret-key"},
+           "enabledPlugins": {"review-kit@tools": true, "old@tools": true, "off@tools": false}}"#,
+    );
+    write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions": {"allow": ["Edit"]}, "enabledPlugins": {"old@tools": false}}"#,
+    );
+    write(
+        project.join(".claude/settings.local.json"),
+        r#"{"permissions": {"deny": ["WebFetch"], "ask": ["Bash"]}}"#,
+    );
+    write(
+        home.join(".claude/plugins/installed_plugins.json"),
+        &format!(
+            r#"{{"version": 2, "plugins": {{"review-kit@tools": [{{"scope": "user", "installPath": "{}"}}]}}}}"#,
+            plugin.display()
+        ),
+    );
+    write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name": "review"}"#,
+    );
+    skill(
+        &plugin.join("skills"),
+        "pr",
+        "---\nname: pr\ndescription: Review.\n---\nSecret steps.",
+    );
+    skill(&plugin.join("skills"), "lint", "Secret lint steps.");
+    (home, project)
+}
+
+#[test]
+fn claude_code_session_starts_send_the_mcp_servers_plugins_and_rule_counts() {
+    let (home, project) = toolset_home("toolset");
+
+    let config = config_fingerprint(&project, &home, "claude_code");
+
+    assert_eq!(
+        config["mcp_servers"],
+        json!([
+            { "name": "github", "scope": "project" },
+            { "name": "linear", "scope": "project" },
+            { "name": "linear", "scope": "user" },
+            { "name": "postgres", "scope": "local" }
+        ])
+    );
+    // The project turns off `old`, and `off` is off.
+    assert_eq!(config["plugins"], json!(["review-kit@tools"]));
+    assert_eq!(config["rules"], json!({ "allow": 3, "deny": 2 }));
+    // A plugin skill has the name that Claude Code reports when it runs, and
+    // no folder.
+    assert_eq!(
+        config["skills"],
+        json!([
+            { "name": "review:lint", "scope": "plugin", "body_bytes": 18 },
+            { "name": "review:pr", "scope": "plugin", "description_bytes": 7, "body_bytes": 13 }
+        ])
+    );
+
+    // Codex keeps its MCP servers and rules in other files.
+    let codex = config_fingerprint(&project, &home, "codex");
+    assert!(codex.get("mcp_servers").is_none());
+    assert_eq!(codex["skills"], json!([]));
+
+    // Without settings, the lists are still there, so the server can tell
+    // "none" from an older client.
+    let empty = config_fingerprint(
+        &temp_home("toolset-none"),
+        &temp_home("toolset-none-home"),
+        "claude_code",
+    );
+    assert_eq!(empty["mcp_servers"], json!([]));
+    assert_eq!(empty["plugins"], json!([]));
+    assert_eq!(empty["rules"], json!({ "allow": 0, "deny": 0 }));
+}
+
+#[test]
+fn caps_the_mcp_servers_and_the_plugin_skills_on_their_own() {
+    let home = temp_home("toolset-caps-home");
+    let project = temp_home("toolset-caps-project");
+    let servers: Vec<String> = (0..MAX_NAMES + 5)
+        .map(|i| format!(r#""s{i:03}": {{}}"#))
+        .collect();
+    write(
+        project.join(".mcp.json"),
+        &format!(r#"{{"mcpServers": {{{}}}}}"#, servers.join(",")),
+    );
+    for i in 0..MAX_SKILLS {
+        skill(&home.join(".claude/skills"), &format!("own-{i:03}"), "x");
+    }
+    let plugin = home.join("plugin");
+    for i in 0..MAX_NAMES + 5 {
+        skill(&plugin.join("skills"), &format!("p{i:03}"), "x");
+    }
+    write(
+        home.join(".claude/settings.json"),
+        r#"{"enabledPlugins": {"kit@m": true}}"#,
+    );
+    write(
+        home.join(".claude/plugins/installed_plugins.json"),
+        &format!(
+            r#"{{"plugins": {{"kit@m": [{{"installPath": "{}"}}]}}}}"#,
+            plugin.display()
+        ),
+    );
+
+    let config = config_fingerprint(&project, &home, "claude_code");
+
+    assert_eq!(config["mcp_servers"].as_array().unwrap().len(), MAX_NAMES);
+    let skills = config["skills"].as_array().unwrap();
+    let scope = |s: &str| skills.iter().filter(|k| k["scope"] == s).count();
+    assert_eq!(
+        (scope("personal"), scope("plugin")),
+        (MAX_SKILLS, MAX_NAMES)
+    );
+    // Without a plugin.json, the plugin name comes from the key.
+    assert_eq!(skills[MAX_SKILLS]["name"], "kit:p000");
+}
+
+#[test]
+fn a_queued_session_start_sends_no_file_content_secret_or_path() {
+    let (home, project) = toolset_home("privacy");
+    let run = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "{args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&[
+        "remote",
+        "add",
+        "origin",
+        "https://ci:secret-token@github.com/acme/api.git",
+    ]);
+    fs::write(project.join("CLAUDE.md"), "Secret instructions.").unwrap();
+    let start = json!({ "session_id": "s1", "hook_event_name": "SessionStart", "cwd": project });
+    let queue = temp_home("privacy-queue");
+    let options = HookOptions {
+        user_home: home.clone(),
+        ..opts("http://x")
+    };
+
+    let path = queue_event(&queue, &start.to_string(), &options)
+        .unwrap()
+        .unwrap();
+    let entry = entry(&path);
+
+    assert_eq!(entry["headers"]["x-geared-repo"], "github.com/acme/api");
+    // The repository root and the session folder are one folder, also when
+    // their paths differ only by a symlink, so each rule counts once.
+    assert_eq!(
+        entry["body"]["geared_config"]["rules"],
+        json!({ "allow": 3, "deny": 2 })
+    );
+    assert_eq!(
+        entry["body"]["geared_config"]["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let sent = entry.to_string().to_lowercase();
+    for word in [
+        "secret", "npx", "--token", "api_key", "bash(", "webfetch", "acme.dev",
+    ] {
+        assert!(!sent.contains(word), "the entry has {word}: {sent}");
+    }
+    assert!(!sent.contains(&project.display().to_string().to_lowercase()));
+    assert!(!sent.contains(&home.display().to_string().to_lowercase()));
+}
+
+#[test]
+fn repo_names_keep_only_the_host_owner_and_name() {
+    for (remote, name) in [
+        ("git@github.com:acme/api.git", Some("github.com/acme/api")),
+        ("https://github.com/acme/api", Some("github.com/acme/api")),
+        (
+            "https://github.com/acme/api.git/",
+            Some("github.com/acme/api"),
+        ),
+        (
+            "https://x-access-token:ghp_abc@github.com/acme/api.git",
+            Some("github.com/acme/api"),
+        ),
+        (
+            "ssh://git@GitHub.com:22/acme/api.git",
+            Some("github.com/acme/api"),
+        ),
+        (
+            "git@gitlab.com:acme/tools/cli.git",
+            Some("gitlab.com/acme/tools/cli"),
+        ),
+        ("/Users/ana/src/api", None),
+        ("file:///Users/ana/src/api.git", None),
+        ("../api", None),
+        ("../acme/api", None),
+        ("", None),
+    ] {
+        assert_eq!(repo_name(remote).as_deref(), name, "{remote}");
+    }
+}
+
+#[test]
+fn leaves_events_in_the_queue_when_the_server_is_down() {
+    let home = temp_home("down");
+    let path = queue_event(&home, &event("git commit -m x"), &opts(&closed_port()))
+        .unwrap()
+        .unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!((result.sent, result.rejected, result.left), (0, 0, 1));
+    assert!(path.exists());
+    assert!(status(&home).2.unwrap().contains("Connection refused"));
+}
+
+#[test]
+fn moves_a_rejected_event_to_the_failed_folder_and_goes_on_with_the_next() {
+    let home = temp_home("reject");
+    fs::create_dir_all(home.join("queue")).unwrap();
+    // The oldest file is not JSON, so the server can never accept it.
+    fs::write(home.join("queue").join("0-1.json"), "not json").unwrap();
+    queue_event(&home, &event("git commit -m b"), &opts(&closed_port())).unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!((result.sent, result.rejected, result.left), (0, 1, 1));
+    assert!(home.join("failed").join("0-1.json").exists());
+    assert_eq!(status(&home).1, 1);
+}
+
+#[test]
+fn a_second_sync_waits_for_the_first_unless_its_lock_is_stale() {
+    let home = temp_home("lock");
+    fs::write(home.join("sync.lock"), "1").unwrap();
+    queue_event(&home, &event("git commit -m x"), &opts(&closed_port())).unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!((result.sent, result.left), (0, 1));
+    assert!(home.join("sync.lock").exists());
+    assert_eq!(status(&home).2, None);
+
+    // A lock older than 10 minutes belongs to a sync that died.
+    let eleven_minutes_ago = SystemTime::now() - Duration::from_secs(660);
+    fs::File::options()
+        .write(true)
+        .open(home.join("sync.lock"))
+        .unwrap()
+        .set_modified(eleven_minutes_ago)
+        .unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!(result.left, 1);
+    assert!(status(&home).2.is_some());
+    assert!(!home.join("sync.lock").exists());
+}
+
+/// Sends a hook event to a real Geared server. Start one, then run
+/// `GEARED_TEST_SERVER=http://localhost:4000 cargo test -- --ignored`.
+#[test]
+#[ignore]
+fn a_real_server_accepts_a_queued_event() {
+    let server = std::env::var("GEARED_TEST_SERVER")
+        .expect("Set GEARED_TEST_SERVER to the URL of a running Geared server.");
+    let home = temp_home("server");
+    // An error from an earlier sync goes away after a send.
+    fs::write(home.join("last_error"), "1 HTTP 503\n").unwrap();
+    let options = HookOptions {
+        token: std::env::var("GEARED_TEST_TOKEN").ok(),
+        ..opts(&server)
+    };
+    // A turn end gives one row on the server, with the agent and the team
+    // of the headers, in the session `geared-client-test`.
+    let stop = json!({ "session_id": "geared-client-test", "hook_event_name": "Stop" });
+    queue_event(&home, &stop.to_string(), &options).unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!((result.sent, result.rejected, result.left), (1, 0, 0));
+    assert_eq!(status(&home), (0, 0, None));
+}

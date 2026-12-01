@@ -1,0 +1,4 @@
+# `cross` builds the Linux binaries in a container without the git folder,
+# so the commit comes from CI.
+[build.env]
+passthrough = ["GEARED_COMMIT"]
