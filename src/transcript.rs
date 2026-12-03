@@ -143,7 +143,8 @@ const CLAUDE_CODE_TYPES: [&str; 4] = [
 ///
 /// None when the file is missing or larger than `MAX_TRANSCRIPT_BYTES`, or
 /// when a line is not UTF-8 or a line of a type above is not JSON. Lines of
-/// other types are not read.
+/// other types are not read. None also when the transcript has no line of
+/// a type above.
 pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
     let file = fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_TRANSCRIPT_BYTES {
@@ -177,6 +178,7 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
             .collect()
     };
 
+    let mut seen = false;
     let mut reader = BufReader::new(file);
     let mut bytes = vec![];
     loop {
@@ -219,8 +221,14 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
                 }
                 skills.extend(skill_entries(attachment));
             }
-            _ => {}
+            _ => continue,
         }
+        seen = true;
+    }
+    // A transcript without these lines comes from a version of Claude Code
+    // that does not write them, and says nothing about the context.
+    if !seen {
+        return None;
     }
 
     let mut by_server: BTreeMap<String, Server> = BTreeMap::new();
@@ -267,10 +275,11 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
 }
 
 /// The byte length of each entry of a `skill_listing` attachment, by the
-/// skill name. An entry starts with a line `- <name>:` (or `- <name>` with
-/// no description), where `<name>` is the next name of `names`, and goes on
-/// to the next entry. A description line that looks like an entry stays in
-/// the entry above, so no description text can become a name.
+/// skill name. An entry starts with a line `- <name>:`, `- <name> (<alias>):`
+/// or `- <name>`, where `<name>` is a name of `names` after the name of the
+/// entry above, and goes on to the next entry. A description line that
+/// looks like an entry of another name stays in the entry above, so no
+/// description text can become a name. A name without an entry is skipped.
 fn skill_entries(attachment: &Value) -> Vec<(String, usize)> {
     let names: Vec<&str> = attachment["names"]
         .as_array()
@@ -278,7 +287,12 @@ fn skill_entries(attachment: &Value) -> Vec<(String, usize)> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let mut next = names.iter().peekable();
+    let starts = |line: &str, name: &str| {
+        line.strip_prefix("- ")
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with(" ("))
+    };
+    let mut left = &names[..];
     let mut entries: Vec<(String, usize)> = vec![];
     for line in attachment["content"]
         .as_str()
@@ -286,13 +300,9 @@ fn skill_entries(attachment: &Value) -> Vec<(String, usize)> {
         .trim_end_matches('\n')
         .split('\n')
     {
-        let starts = next.peek().is_some_and(|name| {
-            line.strip_prefix("- ")
-                .and_then(|rest| rest.strip_prefix(**name))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-        });
-        if starts {
-            entries.push((next.next().unwrap().to_string(), line.len()));
+        if let Some(i) = left.iter().position(|name| starts(line, name)) {
+            entries.push((left[i].to_string(), line.len()));
+            left = &left[i + 1..];
         } else if let Some((_, size)) = entries.last_mut() {
             *size += 1 + line.len();
         }

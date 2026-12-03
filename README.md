@@ -48,7 +48,7 @@ The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Cod
 | `skills` | A list of `{name, listed_bytes}`, the largest first, at most 200 skills. `listed_bytes` is the length of the entry of the skill in the skill list, with the cut that Claude Code applies to a long description. |
 
 - The server name is the part of the tool name `mcp__<server>__<tool>` between `mcp__` and the next `__`. When a name in the MCP configuration of the session matches a longer part, the longest such name is the server.
-- The client sends no `geared_context` when the transcript is missing or larger than 64 MB, or when a line that it uses is not JSON. It does not parse lines of other types.
+- The client sends no `geared_context` when the transcript is missing or larger than 64 MB, when a line that it uses is not JSON, or when the transcript has no such line. It uses the `api-request-shape` lines and the `deferred_tools_delta`, `deferred_tools_record` and `skill_listing` attachments. It does not parse lines of other types.
 - Codex and the other agents send no `geared_context` yet.
 
 ## Commands

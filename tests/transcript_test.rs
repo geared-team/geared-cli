@@ -54,6 +54,9 @@ fn a_claude_code_transcript_gives_the_listed_and_loaded_sizes_of_each_server() {
             // A line that looks like an entry but whose name is not the
             // next listed name stays in the entry above.
             skill("beta", 72),
+            // An entry can have an alias after the name. `ghost` is in the
+            // names but has no entry, and the entries after it still count.
+            skill("epsilon", 45),
             // A listing with `isInitial: false` adds to the one before.
             skill("delta", 32),
             skill("alpha", 28),
@@ -90,6 +93,9 @@ fn a_transcript_that_cannot_be_read_gives_no_context() {
         claude_code(&fixture("claude_code_transcript_broken.jsonl"), &[]),
         None
     );
+    // A transcript without the lines that the reader uses, as from an
+    // older Claude Code, says nothing about the context.
+    assert_eq!(claude_code(&fixture("claude_code_hooks.jsonl"), &[]), None);
     // Only Claude Code has a reader.
     let home = std::env::temp_dir().join("geared-test-no-home");
     assert_eq!(
