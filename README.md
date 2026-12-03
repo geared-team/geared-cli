@@ -71,7 +71,7 @@ geared version
 - For a Homebrew install, the hooks run `<prefix>/bin/geared` (for example `/opt/homebrew/bin/geared`), so they still work after `brew upgrade`.
 - `geared hook` reads the server and the token from the config. The `--server` and `--token` flags of older installs still work and win over the config. `--team` sets the team only on a server without tokens.
 - `geared update` reads `latest.json` of the newest GitHub release (`https://github.com/geared-team/geared-cli/releases/latest/download/latest.json`). When that release is newer than its own, it downloads `geared-<target>` for this OS and CPU from the same release, checks the SHA-256 and renames the file over the binary. When the release is the same, it does nothing. When the release is older, it stops with an error. The binary does not change when a step fails. A Homebrew binary does not change: the command tells you to run `brew upgrade geared-cli`.
-- `geared version` prints the Cargo version and the git commit of the build, for example `0.2.0+1a2b3c4d5e6f`.
+- `geared version` prints the Cargo version and the git commit of the build, for example `0.3.0+1a2b3c4d5e6f`.
 
 The client stores the token with each queued event and sends it as `Authorization: Bearer <token>`. The token decides the team.
 
