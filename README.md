@@ -33,6 +33,23 @@ The client reads each event on the machine and sends only the fields that Geared
 - It sends no prompt text. For a prompt it sends only the length and fixed features, such as "has a stack trace".
 - It sends no command text and no tool output. For `git commit` it sends only the commit SHA. For `gh pr create` it sends only the pull request URL.
 - It sends no file content and no assistant text.
+- At the end of a Claude Code turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
+
+### Context sizes
+
+The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Code. It reads the file at `transcript_path` line by line.
+
+| Field | Values |
+|---|---|
+| `mcp_servers` | A list of `{name, listed_tools, loaded_tools, listed_bytes, loaded_bytes, deferred}`, the largest first, at most 50 servers |
+| `mcp_servers[].listed_tools`, `listed_bytes` | The MCP tools in the tool list of the context. A deferred tool counts its name and a line break. A tool that is not deferred counts the JSON of its definition in the latest request. |
+| `mcp_servers[].loaded_tools`, `loaded_bytes` | The definitions of deferred tools that a tool search loaded in the session, each tool once, as JSON |
+| `mcp_servers[].deferred` | `true` when the context lists at least one tool of the server by its name only |
+| `skills` | A list of `{name, listed_bytes}`, the largest first, at most 200 skills. `listed_bytes` is the length of the entry of the skill in the skill list, with the cut that Claude Code applies to a long description. |
+
+- The server name is the part of the tool name `mcp__<server>__<tool>` between `mcp__` and the next `__`. When a name in the MCP configuration of the session matches a longer part, the longest such name is the server.
+- The client sends no `geared_context` when the transcript is missing or larger than 64 MB, or when a line that it uses is not JSON. It does not parse lines of other types.
+- Codex and the other agents send no `geared_context` yet.
 
 ## Commands
 
