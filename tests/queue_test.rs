@@ -569,6 +569,26 @@ fn turn_ends_and_session_ends_send_the_context_sizes_of_the_transcript() {
     assert!(queued("UserPromptSubmit")["body"]
         .get("geared_context")
         .is_none());
+
+    // A Codex turn end reads the rollout file.
+    let rollout =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex_rollout.jsonl");
+    let event = json!({ "session_id": "c-s1", "hook_event_name": "Stop", "cwd": home, "transcript_path": rollout });
+    let codex = HookOptions {
+        agent: "codex".into(),
+        ..opts("http://x")
+    };
+    let entry = entry(
+        &queue_event(&queue, &event.to_string(), &codex)
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        entry["body"]["geared_context"]["mcp_servers"][0],
+        json!({ "name": "docs", "listed_tools": 0, "loaded_tools": 1, "listed_bytes": 46, "loaded_bytes": 147, "deferred": true })
+    );
+    let sent = entry.to_string().to_lowercase();
+    assert!(!sent.contains("secret") && !sent.contains("/home/dev"));
 }
 
 fn skill(dir: &std::path::Path, folder: &str, text: &str) {

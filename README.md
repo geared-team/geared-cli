@@ -33,11 +33,11 @@ The client reads each event on the machine and sends only the fields that Geared
 - It sends no prompt text. For a prompt it sends only the length and fixed features, such as "has a stack trace".
 - It sends no command text and no tool output. For `git commit` it sends only the commit SHA. For `gh pr create` it sends only the pull request URL.
 - It sends no file content and no assistant text.
-- At the end of a Claude Code turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
+- At the end of a Claude Code or Codex turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
 
 ### Context sizes
 
-The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Code. It reads the file at `transcript_path` line by line.
+The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Code and Codex. It reads the file at `transcript_path` line by line: the session transcript of Claude Code, or the rollout file of Codex.
 
 | Field | Values |
 |---|---|
@@ -47,9 +47,11 @@ The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Cod
 | `mcp_servers[].deferred` | `true` when the context lists at least one tool of the server by its name only |
 | `skills` | A list of `{name, listed_bytes}`, the largest first, at most 200 skills. `listed_bytes` is the length of the entry of the skill in the skill list, with the cut that Claude Code applies to a long description. |
 
-- The server name is the part of the tool name `mcp__<server>__<tool>` between `mcp__` and the next `__`. When a name in the MCP configuration of the session matches a longer part, the longest such name is the server.
-- The client sends no `geared_context` when the transcript is missing or larger than 64 MB, when a line that it uses is not JSON, or when the transcript has no such line. It uses the `api-request-shape` lines and the `deferred_tools_delta`, `deferred_tools_record` and `skill_listing` attachments. It does not parse lines of other types.
-- Codex and the other agents send no `geared_context` yet.
+- The server name is the part of the tool name `mcp__<server>__<tool>` between `mcp__` and the next `__`. When a known server name matches a longer part, the longest such name is the server. Claude Code knows the names in the MCP configuration of the session. Codex knows the servers that it lists.
+- The client sends no `geared_context` when the transcript is missing or larger than 64 MB, when a line that it uses is not JSON, or when the transcript has no such line. It does not parse lines of other types.
+- Claude Code: the client uses the `api-request-shape` lines and the `deferred_tools_delta`, `deferred_tools_record` and `skill_listing` attachments.
+- Codex: the client uses the `world_state` and `custom_tool_call_output` lines. Codex lists each MCP server once, as `- mcp__<server>: <instructions>`, and not its tools. So `listed_tools` is 0, `listed_bytes` is the length of that line and its line break, and `deferred` is `true`. A loaded tool is a JSON object with an `mcp__` name in the output of an `exec` call. A skill is a line `- <name>: <description> (file: <path>)`. A skill in two folders counts its longest line once. The client never sends the path.
+- Other agents send no `geared_context`.
 
 ## Commands
 

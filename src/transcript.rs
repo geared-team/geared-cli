@@ -71,6 +71,7 @@ impl Context {
 pub fn read(agent: &str, path: &Path, cwd: &Path, home: &Path) -> Option<Context> {
     match agent {
         "claude_code" => claude_code(path, &crate::claude_server_names(cwd, home)),
+        "codex" => codex(path),
         _ => None,
     }
 }
@@ -115,8 +116,68 @@ enum Kind {
     Loaded,
 }
 
-// The quoted types of the lines that the Claude Code reader uses. A line
-// without one of them is not parsed, so a long transcript reads fast.
+/// Calls `use_line` with each line of the transcript at `path` that holds
+/// one of the quoted `types`, parsed as JSON. `use_line` says whether it
+/// used the line. A line without one of the types is not parsed, so a long
+/// transcript reads fast.
+///
+/// None when the file is missing or larger than `MAX_TRANSCRIPT_BYTES`,
+/// when a line is not UTF-8 or a line with one of the types is not JSON, or
+/// when `use_line` used no line: a transcript without these lines comes from
+/// a version of the agent that does not write them, and says nothing about
+/// the context.
+fn read_lines(path: &Path, types: &[&str], mut use_line: impl FnMut(&Value) -> bool) -> Option<()> {
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+    let mut used = false;
+    let mut reader = BufReader::new(file);
+    let mut bytes = vec![];
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
+            break;
+        }
+        let line = std::str::from_utf8(&bytes).ok()?;
+        if types.iter().any(|t| line.contains(t)) {
+            used |= use_line(&serde_json::from_str(line).ok()?);
+        }
+    }
+    used.then_some(())
+}
+
+/// The entry of the server `name`, added when it is not there.
+fn server(servers: &mut BTreeMap<String, Server>, name: String) -> &mut Server {
+    servers.entry(name.clone()).or_insert_with(|| Server {
+        name,
+        ..Default::default()
+    })
+}
+
+/// The servers and the skills, each list the largest first and cut to its
+/// cap, so a cap drops the smallest.
+fn context(servers: BTreeMap<String, Server>, skills: BTreeMap<String, usize>) -> Context {
+    let mut servers: Vec<Server> = servers.into_values().collect();
+    servers.sort_by(|a, b| {
+        (b.listed_bytes + b.loaded_bytes)
+            .cmp(&(a.listed_bytes + a.loaded_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    servers.truncate(MAX_SERVERS);
+    let mut skills: Vec<Skill> = skills
+        .into_iter()
+        .map(|(name, listed_bytes)| Skill { name, listed_bytes })
+        .collect();
+    skills.sort_by(|a, b| {
+        b.listed_bytes
+            .cmp(&a.listed_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    skills.truncate(MAX_LISTED_SKILLS);
+    Context { servers, skills }
+}
+
 const CLAUDE_CODE_TYPES: [&str; 4] = [
     "\"api-request-shape\"",
     "\"deferred_tools_delta\"",
@@ -141,15 +202,8 @@ const CLAUDE_CODE_TYPES: [&str; 4] = [
 ///   to the one before. The entry has the cut that Claude Code applies to a
 ///   long description.
 ///
-/// None when the file is missing or larger than `MAX_TRANSCRIPT_BYTES`, or
-/// when a line is not UTF-8 or a line of a type above is not JSON. Lines of
-/// other types are not read. None also when the transcript has no line of
-/// a type above.
+/// None when the transcript cannot be read (`read_lines`).
 pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
-    let file = fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_TRANSCRIPT_BYTES {
-        return None;
-    }
     let mut deferred: BTreeMap<String, usize> = BTreeMap::new();
     let mut listed: BTreeMap<String, usize> = BTreeMap::new();
     let mut loaded: BTreeMap<String, usize> = BTreeMap::new();
@@ -178,19 +232,7 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
             .collect()
     };
 
-    let mut seen = false;
-    let mut reader = BufReader::new(file);
-    let mut bytes = vec![];
-    loop {
-        bytes.clear();
-        if reader.read_until(b'\n', &mut bytes).ok()? == 0 {
-            break;
-        }
-        let line = std::str::from_utf8(&bytes).ok()?;
-        if !CLAUDE_CODE_TYPES.iter().any(|t| line.contains(t)) {
-            continue;
-        }
-        let line: Value = serde_json::from_str(line).ok()?;
+    read_lines(path, &CLAUDE_CODE_TYPES, |line| {
         let attachment = &line["attachment"];
         match (line["type"].as_str(), attachment["type"].as_str()) {
             (Some("api-request-shape"), _) => {
@@ -221,15 +263,10 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
                 }
                 skills.extend(skill_entries(attachment));
             }
-            _ => continue,
+            _ => return false,
         }
-        seen = true;
-    }
-    // A transcript without these lines comes from a version of Claude Code
-    // that does not write them, and says nothing about the context.
-    if !seen {
-        return None;
-    }
+        true
+    })?;
 
     let mut by_server: BTreeMap<String, Server> = BTreeMap::new();
     let tools = (deferred.iter().map(|t| (t, Kind::Deferred)))
@@ -239,10 +276,7 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
         let Some(name) = server_of(tool, servers) else {
             continue;
         };
-        let server = by_server.entry(name.clone()).or_insert_with(|| Server {
-            name,
-            ..Default::default()
-        });
+        let server = server(&mut by_server, name);
         if kind == Kind::Loaded {
             server.loaded_tools += 1;
             server.loaded_bytes += size;
@@ -252,26 +286,127 @@ pub fn claude_code(path: &Path, servers: &[String]) -> Option<Context> {
             server.deferred |= kind == Kind::Deferred;
         }
     }
+    Some(context(by_server, skills))
+}
 
-    // The largest first, so a cap drops the smallest.
-    let mut servers: Vec<Server> = by_server.into_values().collect();
-    servers.sort_by(|a, b| {
-        (b.listed_bytes + b.loaded_bytes)
-            .cmp(&(a.listed_bytes + a.loaded_bytes))
-            .then_with(|| a.name.cmp(&b.name))
+const CODEX_TYPES: [&str; 2] = ["\"world_state\"", "\"custom_tool_call_output\""];
+
+/// The context of a Codex session, from its rollout file:
+///
+/// - Listed MCP servers: Codex lists each server once, not its tools, as
+///   the line `- mcp__<server>: <instructions>` from `payload.state.tools`
+///   of the latest `world_state` line. A server counts that line and its
+///   line break, has no listed tools and is always deferred.
+/// - Loaded MCP tools: the model finds tools with code in the `exec` tool,
+///   and the definitions come back in the text of a
+///   `custom_tool_call_output`. Each JSON object in that text whose `name`
+///   starts with `mcp__` counts once in the session, for its JSON length.
+///   The listed server names decide the server of a tool (`server_of`).
+/// - Skills: each line `- <name>: <description> (file: <path>)` of
+///   `payload.state.host_skills.body` in the latest `world_state`. A skill
+///   that is there twice, from two folders, counts its longest line.
+///
+/// None when the rollout cannot be read (`read_lines`).
+pub fn codex(path: &Path) -> Option<Context> {
+    let mut listed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut loaded: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skills: BTreeMap<String, usize> = BTreeMap::new();
+
+    read_lines(path, &CODEX_TYPES, |line| {
+        let payload = &line["payload"];
+        match (line["type"].as_str(), payload["type"].as_str()) {
+            (Some("world_state"), _) => {
+                let state = &payload["state"];
+                if let Some(tools) = state["tools"].as_object() {
+                    listed = tools
+                        .iter()
+                        .filter_map(|(key, text)| {
+                            let name = clean_name(key.strip_prefix("mcp__")?);
+                            let text = text.as_str().unwrap_or_default();
+                            let size = format!("- {key}: {text}\n").len();
+                            (!name.is_empty()).then_some((name, size))
+                        })
+                        .collect();
+                }
+                if let Some(body) = state["host_skills"]["body"].as_str() {
+                    skills = codex_skills(body);
+                }
+            }
+            (Some("response_item"), Some("custom_tool_call_output")) => {
+                let output = &payload["output"];
+                let texts: Vec<&str> = match output.as_array() {
+                    Some(items) => items.iter().filter_map(|i| i["text"].as_str()).collect(),
+                    None => output.as_str().into_iter().collect(),
+                };
+                for text in texts {
+                    loaded.extend(tool_objects(text));
+                }
+            }
+            _ => return false,
+        }
+        true
+    })?;
+
+    let names: Vec<String> = listed.keys().cloned().collect();
+    let mut by_server: BTreeMap<String, Server> = BTreeMap::new();
+    for (name, size) in listed {
+        let server = server(&mut by_server, name);
+        server.listed_bytes += size;
+        server.deferred = true;
+    }
+    for (tool, size) in loaded {
+        if let Some(name) = server_of(&tool, &names) {
+            let server = server(&mut by_server, name);
+            server.loaded_tools += 1;
+            server.loaded_bytes += size;
+        }
+    }
+    Some(context(by_server, skills))
+}
+
+/// The JSON objects in `text` whose `name` starts with `mcp__`, as the name
+/// and the JSON length. The text can hold other text around the JSON, so
+/// the function tries to parse an object at each `{`. Text that holds no
+/// such object gives an empty list.
+fn tool_objects(text: &str) -> Vec<(String, usize)> {
+    let mut found = vec![];
+    if !text.contains("\"mcp__") {
+        return found;
+    }
+    let mut at = 0;
+    while let Some(i) = text[at..].find('{') {
+        let start = at + i;
+        at = start + 1;
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = values.next() {
+            if let Some(name) = value["name"].as_str().filter(|n| n.starts_with("mcp__")) {
+                found.push((name.to_string(), value.to_string().len()));
+                at = start + values.byte_offset();
+            }
+        }
+    }
+    found
+}
+
+/// The byte length of each skill line `- <name>: <description> (file:
+/// <path>)` of a Codex skill list, by the skill name, the longest line of
+/// each name. The name is the text before the first `: `. Other lines, such
+/// as the skill folders, do not count. The path never leaves the machine.
+fn codex_skills(body: &str) -> BTreeMap<String, usize> {
+    let mut skills = BTreeMap::new();
+    let entries = body.lines().filter_map(|line| {
+        let rest = line.strip_prefix("- ")?;
+        if !(line.ends_with(')') && line.contains(" (file: ")) {
+            return None;
+        }
+        let name = clean_name(rest.split_once(": ")?.0);
+        (!name.is_empty()).then_some((name, line.len()))
     });
-    servers.truncate(MAX_SERVERS);
-    let mut skills: Vec<Skill> = skills
-        .into_iter()
-        .map(|(name, listed_bytes)| Skill { name, listed_bytes })
-        .collect();
-    skills.sort_by(|a, b| {
-        b.listed_bytes
-            .cmp(&a.listed_bytes)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    skills.truncate(MAX_LISTED_SKILLS);
-    Some(Context { servers, skills })
+    for (name, size) in entries {
+        let longest = skills.entry(name).or_insert(0);
+        *longest = size.max(*longest);
+    }
+    skills
 }
 
 /// The byte length of each entry of a `skill_listing` attachment, by the

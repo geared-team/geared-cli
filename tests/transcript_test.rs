@@ -1,4 +1,4 @@
-use geared::transcript::{claude_code, read, server_of, Server, Skill};
+use geared::transcript::{claude_code, codex, read, server_of, Server, Skill};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
@@ -96,15 +96,46 @@ fn a_transcript_that_cannot_be_read_gives_no_context() {
     // A transcript without the lines that the reader uses, as from an
     // older Claude Code, says nothing about the context.
     assert_eq!(claude_code(&fixture("claude_code_hooks.jsonl"), &[]), None);
-    // Only Claude Code has a reader.
+    // An agent without a reader.
     let home = std::env::temp_dir().join("geared-test-no-home");
     assert_eq!(
         read(
-            "codex",
+            "cursor",
             &fixture("claude_code_transcript.jsonl"),
             &home,
             &home
         ),
         None
     );
+}
+
+#[test]
+fn a_codex_rollout_gives_the_listed_servers_and_the_tools_that_exec_loaded() {
+    let context = codex(&fixture("codex_rollout.jsonl")).unwrap();
+    assert_eq!(
+        context.servers,
+        vec![
+            // The line `- mcp__docs: <instructions>` and its line break. The
+            // search tool came back from exec in two outputs and counts once.
+            server("docs", (0, 46), (1, 147), true),
+            // The listed name decides a server name with `__`. The tool was
+            // in other text and in an indented object.
+            server("acme__wiki", (0, 32), (1, 78), true),
+            server("plain", (0, 15), (0, 0), true),
+        ]
+    );
+    // The first world state is not the latest, so `old` is gone. Prose that
+    // names a tool loads nothing, and `exec_command` is not an MCP tool.
+    assert_eq!(
+        context.skills,
+        vec![
+            // The name is the text before the first `: `.
+            skill("team:review", 85),
+            // The same skill from two folders counts its longest line once.
+            skill("alpha", 81),
+        ]
+    );
+    assert_eq!(codex(&fixture("codex_rollout_broken.jsonl")), None);
+    // A rollout without a world state, as from an older Codex.
+    assert_eq!(codex(&fixture("codex_hooks.jsonl")), None);
 }
