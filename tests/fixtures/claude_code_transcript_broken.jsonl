@@ -1,0 +1,2 @@
+{"type":"attachment","sessionId":"s1","cwd":"/home/dev/demo","attachment":{"type":"deferred_tools_delta","addedNames":["Bash","CronCreate","mcp__docs__search","mcp__docs__fetch","mcp__docs__index","mcp__acme__wiki__lookup"],"removedNames":[],"readdedNames":[]},"rendered":[{"content":"SECRET-RENDERED"}]}
+{"type":"attachment","attachment":{"type":"skill_listing","content":"- alpha: SECRET-ALPHA

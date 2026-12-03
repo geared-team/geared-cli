@@ -9,6 +9,7 @@
 
 mod features;
 pub mod install;
+pub mod transcript;
 pub mod update;
 
 use features::{ends_with_question, prompt_features};
@@ -580,35 +581,8 @@ pub fn toolset(
     root: Option<&Path>,
     home: &Path,
 ) -> (serde_json::Map<String, Value>, Vec<Value>) {
-    // Git gives the real path of the root, so a folder behind a symlink
-    // compares by its real path too, and its settings count once.
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut projects = vec![cwd.to_path_buf()];
-    if let Some(root) = root.filter(|r| real(r) != real(cwd)) {
-        projects.push(root.to_path_buf());
-    }
-    let user = read_json(&home.join(".claude.json"));
-
-    let mut servers: Vec<(String, &str)> = vec![];
-    let mut add = |list: &Value, scope| {
-        if let Some(map) = list.as_object() {
-            servers.extend(map.keys().map(|name| (clean_name(name), scope)));
-        }
-    };
-    add(&user["mcpServers"], "user");
-    for dir in &projects {
-        add(&read_json(&dir.join(".mcp.json"))["mcpServers"], "project");
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        for key in [dir, &canonical] {
-            add(
-                &user["projects"][key.to_string_lossy().as_ref()]["mcpServers"],
-                "local",
-            );
-        }
-    }
-    servers.retain(|(name, _)| !name.is_empty());
-    servers.sort();
-    servers.dedup();
+    let projects = claude_projects(cwd, root);
+    let servers = mcp_servers(&projects, home);
 
     let mut settings = vec![read_json(&home.join(".claude/settings.json"))];
     for name in ["settings.json", "settings.local.json"] {
@@ -653,6 +627,55 @@ pub fn toolset(
     let skills = plugin_skills(home, &plugins);
     fields.insert("plugins".into(), json!(plugins));
     (fields, skills)
+}
+
+/// The folders whose Claude Code settings apply to a session in `cwd`: `cwd`,
+/// and the repository `root` when it is another folder.
+fn claude_projects(cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+    // Git gives the real path of the root, so a folder behind a symlink
+    // compares by its real path too, and its settings count once.
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut projects = vec![cwd.to_path_buf()];
+    if let Some(root) = root.filter(|r| real(r) != real(cwd)) {
+        projects.push(root.to_path_buf());
+    }
+    projects
+}
+
+/// The names of the MCP servers of a Claude Code session in `cwd`.
+pub(crate) fn claude_server_names(cwd: &Path, home: &Path) -> Vec<String> {
+    let root = git(&cwd.to_string_lossy(), &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    mcp_servers(&claude_projects(cwd, root.as_deref()), home)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The MCP servers of a Claude Code session in the `projects` folders, as
+/// `(name, scope)` pairs, sorted and without empty names (`toolset`).
+fn mcp_servers(projects: &[PathBuf], home: &Path) -> Vec<(String, &'static str)> {
+    let user = read_json(&home.join(".claude.json"));
+    let mut servers: Vec<(String, &str)> = vec![];
+    let mut add = |list: &Value, scope| {
+        if let Some(map) = list.as_object() {
+            servers.extend(map.keys().map(|name| (clean_name(name), scope)));
+        }
+    };
+    add(&user["mcpServers"], "user");
+    for dir in projects {
+        add(&read_json(&dir.join(".mcp.json"))["mcpServers"], "project");
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        for key in [dir, &canonical] {
+            add(
+                &user["projects"][key.to_string_lossy().as_ref()]["mcpServers"],
+                "local",
+            );
+        }
+    }
+    servers.retain(|(name, _)| !name.is_empty());
+    servers.sort();
+    servers.dedup();
+    servers
 }
 
 /// The skills of the enabled `plugins`, as `toolset` says. A plugin without
@@ -888,7 +911,7 @@ fn unquote(quote: char, raw: &str) -> String {
 }
 
 /// A name without control characters, cut to `MAX_SKILL_NAME` characters.
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control())
         .take(MAX_SKILL_NAME)
