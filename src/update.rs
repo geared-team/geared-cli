@@ -1,7 +1,8 @@
-//! `geared update`: replaces the binary with the client that the Geared
-//! server serves, after it checks the SHA-256.
+//! `geared update`: replaces the binary with the client of the newest
+//! GitHub release, after it checks the SHA-256.
 
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
@@ -12,7 +13,23 @@ pub const VERSION: &str = env!("GEARED_VERSION");
 /// The largest client that `update` downloads.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The build target of this OS and CPU, as in `latest.json` of the server.
+/// The GitHub releases of the client. Each release has `latest.json` and
+/// the binary `geared-<target>` of each target, under the tag `v<release>`.
+pub const RELEASES: &str = "https://github.com/geared-team/geared-cli/releases";
+
+/// The release of a version `MAJOR.MINOR.PATCH+commit`, without the commit.
+fn release(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = core(version).split('.').map(|p| p.parse().ok());
+    let release = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(release)
+}
+
+/// The version without the commit: `0.2.0` for `0.2.0+1a2b3c4d5e6f`.
+fn core(version: &str) -> &str {
+    version.split('+').next().unwrap_or(version)
+}
+
+/// The build target of this OS and CPU, as in `latest.json`.
 /// The Linux builds are static (musl), so they run on every distribution.
 pub fn target() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -26,47 +43,56 @@ pub fn target() -> Option<&'static str> {
 
 #[derive(Debug, PartialEq)]
 pub enum Updated {
-    /// The server has the same version.
+    /// The newest release is the release of this binary.
     Current(String),
     /// The binary changed from the first version to the second.
     Replaced(String, String),
 }
 
-/// Reads `<server>/client/latest.json`. When its version differs from
-/// `version`, downloads the file for `target`, checks its SHA-256, and
-/// renames it over `exe`. The binary does not change when a step fails.
-pub fn update(server: &str, exe: &Path, version: &str, target: &str) -> Result<Updated, String> {
-    let server = server.trim_end_matches('/');
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .build();
-    let url = format!("{server}/client/latest.json");
+/// Reads `<releases>/latest/download/latest.json`. When its release is newer
+/// than the release of `version`, downloads `geared-<target>` from the tag
+/// of that release, checks the SHA-256 and renames the file over `exe`. An
+/// older release is an error. The binary does not change when a step fails.
+pub fn update(releases: &str, exe: &Path, version: &str, target: &str) -> Result<Updated, String> {
+    let releases = releases.trim_end_matches('/');
+    let agent = crate::agent(Duration::from_secs(10), Duration::from_secs(300));
+    let url = format!("{releases}/latest/download/latest.json");
     let text = agent
         .get(&url)
         .call()
         .map_err(|e| format!("cannot read {url}: {e}"))?
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| format!("cannot read {url}: {e}"))?;
     let latest: Value =
         serde_json::from_str(&text).map_err(|e| format!("{url} is not JSON: {e}"))?;
     let new = latest["version"]
         .as_str()
         .ok_or_else(|| format!("{url} has no version"))?;
-    if new == version {
-        return Ok(Updated::Current(version.into()));
-    }
-    let entry = &latest["targets"][target];
-    let (Some(file), Some(sha256)) = (entry["file"].as_str(), entry["sha256"].as_str()) else {
-        return Err(format!("the server has no client for {target}"));
+    let (Some(have), Some(got)) = (release(version), release(new)) else {
+        return Err(format!("cannot compare the versions {version} and {new}"));
     };
+    match got.cmp(&have) {
+        Ordering::Equal => return Ok(Updated::Current(version.into())),
+        Ordering::Less => {
+            return Err(format!(
+                "the newest release is {new}, which is older than {version}. The binary did not change."
+            ))
+        }
+        Ordering::Greater => {}
+    }
+    let Some(sha256) = latest["targets"][target]["sha256"].as_str() else {
+        return Err(format!("the release {new} has no client for {target}"));
+    };
+    let file = format!("geared-{target}");
 
-    let url = format!("{server}/client/{file}");
+    let url = format!("{releases}/download/v{}/{file}", core(new));
     let mut bytes = vec![];
     agent
         .get(&url)
         .call()
         .map_err(|e| format!("cannot download {url}: {e}"))?
+        .into_body()
         .into_reader()
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -74,7 +100,7 @@ pub fn update(server: &str, exe: &Path, version: &str, target: &str) -> Result<U
     if bytes.len() as u64 > MAX_BYTES {
         return Err(format!("{url} is larger than {MAX_BYTES} bytes"));
     }
-    let got = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+    let got = hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref());
     if !got.eq_ignore_ascii_case(sha256) {
         return Err(format!(
             "the SHA-256 of {file} is {got}, not {sha256}. The binary did not change."

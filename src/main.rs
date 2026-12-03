@@ -10,8 +10,9 @@
 //! geared status
 //!     Shows the queued and failed events and the last error.
 //! geared update
-//!     Replaces this binary with the client of the server, when the version
-//!     differs. A Homebrew binary does not change: Homebrew updates it.
+//!     Replaces this binary with the client of the newest GitHub release of
+//!     geared-team/geared-cli, when that release is newer. It needs access
+//!     to github.com. A Homebrew binary does not change: Homebrew updates it.
 //! geared version
 //!     Shows the version.
 
@@ -97,15 +98,12 @@ fn main() {
                 println!("This client came from Homebrew. Run: brew upgrade geared-cli");
                 return;
             }
-            let Some(server) = arg(&args, "--server").or_else(|| saved("server")) else {
-                fail("no server. Run geared install first.");
-            };
             let Some(target) = update::target() else {
                 fail("Geared has no client for this OS and CPU.");
             };
-            match update::update(&server, &current_exe(), VERSION, target) {
+            match update::update(update::RELEASES, &current_exe(), VERSION, target) {
                 Ok(Updated::Current(version)) => {
-                    println!("geared {version} is the version of the server.")
+                    println!("geared {version} is the newest release.")
                 }
                 Ok(Updated::Replaced(old, new)) => println!("Updated geared from {old} to {new}."),
                 Err(e) => fail(&e),

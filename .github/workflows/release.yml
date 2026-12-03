@@ -3,20 +3,30 @@
 #
 # The release has, for each target, the binary `geared-<target>` and the
 # archive `geared-<target>.tar.gz`, then `checksums.txt` (SHA-256 of each
-# file) and `latest.json`. A Geared server serves the binaries and
-# `latest.json` for its install script and for `geared update`. Homebrew
-# uses the archives.
+# file) and `latest.json`. `geared update` reads `latest.json` of the newest
+# release and downloads the binary from it. A Geared server serves the
+# binaries and `latest.json` for its install script. Homebrew uses the
+# archives.
+#
+# A pull request that changes the build, or a manual run, builds the 4
+# targets and publishes nothing.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/release.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  # The tag must be "v" and the version in Cargo.toml.
+  # On a tag, the tag must be "v" and the version in Cargo.toml.
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -28,14 +38,16 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version="$(awk -F '"' '/^version = /{ print $2; exit }' Cargo.toml)"
-          if [ "$TAG" != "v$version" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "v$version" ]; then
             echo "The tag $TAG is not v$version, the version in Cargo.toml." >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  # The macOS runner builds both Mac targets. `cross` builds the static
-  # Linux targets in containers that have the C toolchain that `ring` needs.
+  # The macOS runner builds both Mac targets. A Linux runner of each CPU
+  # builds the static musl target with cargo-zigbuild, so `zig cc` (clang)
+  # compiles aws-lc-rs. The GCC 9.2 of the `cross` images has a memcmp bug
+  # (GCC bug 95189) that aws-lc does not detect when it cross-compiles.
   build:
     needs: version
     strategy:
@@ -48,7 +60,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
           - target: aarch64-unknown-linux-musl
-            runner: ubuntu-latest
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -58,13 +70,23 @@ jobs:
       # The version of the client is the Cargo version and this commit.
       - run: echo "GEARED_COMMIT=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - if: runner.os == 'Linux'
         uses: taiki-e/install-action@v2
         with:
-          tool: cross
+          tool: cargo-zigbuild
       - if: runner.os == 'Linux'
-        run: cross build --release --locked --target ${{ matrix.target }}
+        run: |
+          zig cc --version
+          cargo zigbuild --release --locked --target ${{ matrix.target }}
+          # The runner has the CPU of the target, so the binary must run.
+          target/${{ matrix.target }}/release/geared version
       - if: runner.os == 'macOS'
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cc --version
+          cargo build --release --locked --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/geared "geared-${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
         with:
@@ -74,6 +96,7 @@ jobs:
 
   release:
     needs: [version, build]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,7 +115,7 @@ jobs:
         run: |
           chmod 755 geared-*
           full="$(./geared-x86_64-unknown-linux-musl version)"
-          # The cross build must get the commit from Cross.toml.
+          # The build must get the commit from GEARED_COMMIT.
           if [ "$full" != "$VERSION+${GITHUB_SHA::12}" ]; then
             echo "The client version $full is not $VERSION+${GITHUB_SHA::12}." >&2
             exit 1

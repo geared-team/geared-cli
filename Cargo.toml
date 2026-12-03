@@ -6,9 +6,14 @@ description = "Sends Claude Code and Codex hook events to a Geared server, with 
 license = "Apache-2.0"
 
 [dependencies]
-ring = "0.17"
+aws-lc-rs = "1"
+# aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-ureq = "2"
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+webpki-roots = "1"
 
 [profile.release]
 opt-level = "z"

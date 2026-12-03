@@ -477,6 +477,19 @@ fn no_fixture_sends_text_or_paths() {
     }
 }
 
+/// A recorded session cannot be decrypted later by a quantum computer when
+/// the server accepts the hybrid group. Run `cargo run --example tls_group`
+/// to see the group that a server chooses.
+#[test]
+fn tls_offers_the_post_quantum_key_exchange_first() {
+    let groups: Vec<_> = geared::tls_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+}
+
 #[test]
 fn decides_from_the_answer_of_the_server() {
     assert_eq!(outcome(Ok(200)), Sent::Accepted);

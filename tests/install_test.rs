@@ -282,7 +282,7 @@ fn serve(files: HashMap<String, Vec<u8>>) -> String {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -292,55 +292,60 @@ fn sha256(bytes: &[u8]) -> String {
 fn latest(version: &str, sha: &str) -> Vec<u8> {
     json!({
         "version": version,
-        "targets": { "aarch64-apple-darwin": { "file": "geared-aarch64-apple-darwin", "sha256": sha } }
+        // `update` builds the file name from the target and ignores `file`.
+        "targets": { "aarch64-apple-darwin": { "file": "not-this-file", "sha256": sha } }
     })
     .to_string()
     .into_bytes()
 }
 
 #[test]
-fn update_replaces_the_binary_only_when_the_sha256_matches() {
+fn update_replaces_the_binary_only_with_a_newer_release_and_the_right_sha256() {
     let dir = temp_dir("update");
     let exe = dir.join("geared");
     fs::write(&exe, b"old binary").unwrap();
     let new = b"new binary".to_vec();
     let target = "aarch64-apple-darwin";
+    let check = |releases: &str| update(releases, &exe, "0.1.0+a", target);
+    // The files of a GitHub release: `latest.json` of the newest release and
+    // the binary under the tag of the release, without the commit.
+    let releases = |version: &str, sha: &str| {
+        serve(HashMap::from([
+            ("/latest/download/latest.json".into(), latest(version, sha)),
+            (
+                "/download/v0.2.0/geared-aarch64-apple-darwin".into(),
+                new.clone(),
+            ),
+        ]))
+    };
+    let sha = sha256(&new);
 
-    // A wrong SHA-256: the binary does not change.
-    let bad = serve(HashMap::from([
-        (
-            "/client/latest.json".into(),
-            latest("0.2.0+b", &sha256(b"other")),
-        ),
-        ("/client/geared-aarch64-apple-darwin".into(), new.clone()),
-    ]));
-    let error = update(&bad, &exe, "0.1.0+a", target).unwrap_err();
+    // A wrong SHA-256.
+    let error = check(&releases("0.2.0+b", &sha256(b"other"))).unwrap_err();
     assert!(error.contains("SHA-256"), "{error}");
+
+    // The same release, also from another commit: nothing to download.
+    for version in ["0.1.0+a", "0.1.0+z"] {
+        assert_eq!(
+            check(&releases(version, "x")).unwrap(),
+            Updated::Current("0.1.0+a".into())
+        );
+    }
+
+    // An older release, and a version that is not MAJOR.MINOR.PATCH.
+    let good = releases("0.2.0+b", &sha);
+    let error = update(&good, &exe, "0.3.0+a", target).unwrap_err();
+    assert!(error.contains("older"), "{error}");
+    let error = check(&releases("latest", &sha)).unwrap_err();
+    assert!(error.contains("cannot compare"), "{error}");
+
+    // A target that the release does not have.
+    assert!(update(&good, &exe, "0.1.0+a", "x86_64-apple-darwin").is_err());
     assert_eq!(fs::read(&exe).unwrap(), b"old binary");
 
-    // The same version: nothing to download.
-    let same = serve(HashMap::from([(
-        "/client/latest.json".into(),
-        latest("0.1.0+a", "x"),
-    )]));
+    // A newer release with the right SHA-256: the new file replaces the binary.
     assert_eq!(
-        update(&same, &exe, "0.1.0+a", target).unwrap(),
-        Updated::Current("0.1.0+a".into())
-    );
-
-    // A target that the server does not have.
-    assert!(update(&bad, &exe, "0.1.0+a", "x86_64-apple-darwin").is_err());
-
-    // The right SHA-256: the new file replaces the binary and can run.
-    let good = serve(HashMap::from([
-        (
-            "/client/latest.json".into(),
-            latest("0.2.0+b", &sha256(&new)),
-        ),
-        ("/client/geared-aarch64-apple-darwin".into(), new.clone()),
-    ]));
-    assert_eq!(
-        update(&format!("{good}/"), &exe, "0.1.0+a", target).unwrap(),
+        check(&format!("{good}/")).unwrap(),
         Updated::Replaced("0.1.0+a".into(), "0.2.0+b".into())
     );
     assert_eq!(fs::read(&exe).unwrap(), new);
@@ -433,11 +438,9 @@ fn update_from_homebrew_changes_nothing_and_names_brew_upgrade() {
     }
     assert_eq!(fs::read(&exe).unwrap(), built);
 
-    // The same binary outside a Cellar tries to update, and fails here
-    // because it has no server.
+    // The same binary outside a Cellar is not a Homebrew binary, so
+    // `geared update` downloads from GitHub. The test does not run it.
     let plain = dir.join("plain-geared");
     fs::copy(&exe, &plain).unwrap();
-    let out = run(&plain, &home, &["update"]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no server"));
+    assert_eq!(geared::install::homebrew_prefix(&plain), None);
 }

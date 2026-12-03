@@ -19,6 +19,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1092,6 +1093,28 @@ pub fn request(entry: &Value) -> (String, Vec<(String, String)>, String) {
     )
 }
 
+/// The TLS crypto of every connection, to the server and to GitHub: rustls
+/// with aws-lc-rs, which offers the post-quantum key exchange X25519MLKEM768
+/// first.
+pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The HTTP client of every request, to the server and to GitHub. `timeout`
+/// covers the whole request. The client uses no proxy from the environment.
+pub fn agent(connect: Duration, timeout: Duration) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(tls_provider())
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .proxy(None)
+        .timeout_connect(Some(connect))
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
 pub fn send(path: &Path, timeout: Duration) -> Sent {
     let entry: Value = match fs::read_to_string(path)
         .ok()
@@ -1101,14 +1124,13 @@ pub fn send(path: &Path, timeout: Duration) -> Sent {
         None => return Sent::Rejected("the queued file is not JSON".into()),
     };
     let (url, headers, body) = request(&entry);
-    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-    let mut req = agent.post(&url);
+    let mut req = agent(timeout, timeout).post(&url);
     for (k, v) in &headers {
-        req = req.set(k, v);
+        req = req.header(k, v);
     }
-    outcome(match req.send_string(&body) {
-        Ok(response) => Ok(response.status()),
-        Err(ureq::Error::Status(code, _)) => Ok(code),
+    outcome(match req.send(&body) {
+        Ok(response) => Ok(response.status().as_u16()),
+        Err(ureq::Error::StatusCode(code)) => Ok(code),
         Err(e) => Err(e.to_string()),
     })
 }
