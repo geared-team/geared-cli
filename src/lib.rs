@@ -387,6 +387,10 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
         event["hook_event_name"].as_str(),
         Some("SessionStart" | "sessionStart")
     );
+    let end = matches!(
+        event["hook_event_name"].as_str(),
+        Some("Stop" | "SessionEnd")
+    );
     // The folder stays on the machine. Cursor sends the workspace folders
     // instead of `cwd`.
     let raw: Value = serde_json::from_str(input).unwrap_or_default();
@@ -424,6 +428,19 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
 
     if start {
         event["geared_config"] = config_fingerprint(Path::new(&cwd), &opts.user_home, &opts.agent);
+    }
+    // Only names, counts and byte sizes of the transcript leave the machine.
+    if end {
+        if let Some(context) = raw["transcript_path"].as_str().and_then(|path| {
+            transcript::read(
+                &opts.agent,
+                Path::new(path),
+                Path::new(&cwd),
+                &opts.user_home,
+            )
+        }) {
+            event["geared_context"] = context.to_json();
+        }
     }
 
     let entry = json!({ "server": opts.server, "headers": headers, "body": event });

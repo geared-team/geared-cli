@@ -519,6 +519,58 @@ fn queues_session_starts_with_a_config_fingerprint() {
     assert!(entry["body"].get("cwd").is_none());
 }
 
+#[test]
+fn turn_ends_and_session_ends_send_the_context_sizes_of_the_transcript() {
+    let home = temp_home("context-home");
+    // Claude Code names the tools of `acme::wiki` `mcp__acme__wiki__<tool>`.
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers": {"acme::wiki": {"command": "npx", "args": ["--token", "secret"]}}}"#,
+    )
+    .unwrap();
+    let transcript = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude_code_transcript.jsonl");
+    let options = HookOptions {
+        user_home: home.clone(),
+        ..opts("http://x")
+    };
+    let queue = temp_home("context-queue");
+    let queued = |hook: &str| {
+        let event = json!({ "session_id": "s1", "hook_event_name": hook, "cwd": home, "transcript_path": transcript, "prompt": "secret" });
+        entry(
+            &queue_event(&queue, &event.to_string(), &options)
+                .unwrap()
+                .unwrap(),
+        )
+    };
+
+    for hook in ["Stop", "SessionEnd"] {
+        let entry = queued(hook);
+        let context = &entry["body"]["geared_context"];
+        let servers: Vec<&str> = context["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(servers, ["docs", "notes", "acme__wiki"]);
+        assert_eq!(
+            context["mcp_servers"][0],
+            json!({ "name": "docs", "listed_tools": 2, "loaded_tools": 1, "listed_bytes": 35, "loaded_bytes": 173, "deferred": true })
+        );
+        assert_eq!(
+            context["skills"][0],
+            json!({ "name": "gamma", "listed_bytes": 1547 })
+        );
+        let sent = entry.to_string().to_lowercase();
+        assert!(!sent.contains("secret"), "the entry has text: {sent}");
+        assert!(!sent.contains("/home/dev") && !sent.contains("claude_code_transcript"));
+    }
+    assert!(queued("UserPromptSubmit")["body"]
+        .get("geared_context")
+        .is_none());
+}
+
 fn skill(dir: &std::path::Path, folder: &str, text: &str) {
     fs::create_dir_all(dir.join(folder)).unwrap();
     fs::write(dir.join(folder).join("SKILL.md"), text).unwrap();
