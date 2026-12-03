@@ -310,6 +310,52 @@ fn prompt_features_follow_fixed_rules() {
     assert_eq!(ack("continue with the parser"), "none");
 }
 
+fn exec(input: Value) -> Value {
+    let event = json!({ "session_id": "c-s1", "hook_event_name": "PostToolUse", "tool_name": "exec", "tool_use_id": "call_1", "tool_input": input, "tool_response": "secret result" });
+    keep(&event.to_string()).unwrap()
+}
+
+#[test]
+fn exec_calls_send_the_mcp_tools_that_their_code_calls_but_not_the_code() {
+    let code = r#"const r = await tools.mcp__spike__gamma({x: 1}); // secret
+const again = await tools.mcp__spike__gamma({x: 2});
+const b = await tools["mcp__docs__search"]({q: "secret"});
+const c = await tools['mcp__docs__fetch']({});
+// tools.mcp__in_comment__only is in a comment, and counts.
+const s = "tools.mcp__in_string__only";
+const no = mytools.mcp__other__x + tools["mcp__open__quote];
+text(r);"#;
+    let kept = exec(json!(code));
+    assert_eq!(
+        kept["mcp_tools"],
+        json!({
+            "mcp__docs__fetch": 1, "mcp__docs__search": 1, "mcp__in_comment__only": 1,
+            "mcp__in_string__only": 1, "mcp__spike__gamma": 2
+        })
+    );
+    assert_eq!(kept["tool_name"], "exec");
+    assert_eq!(kept["tool_input_bytes"], code.len());
+    assert!(!kept.to_string().contains("secret"));
+
+    // The code can be inside an object.
+    let object = exec(json!({ "code": "await tools.mcp__spike__alpha()", "timeout_ms": 1000 }));
+    assert_eq!(object["mcp_tools"], json!({ "mcp__spike__alpha": 1 }));
+
+    // No MCP reference: no field.
+    let plain = exec(json!("const r = await tools.exec_command({cmd: \"ls\"});"));
+    assert!(plain.get("mcp_tools").is_none());
+
+    // At most MAX_EXEC_TOOLS names.
+    let many: String = (0..60)
+        .map(|i| format!("tools.mcp__s__t{i:02}();"))
+        .collect();
+    let capped = exec(json!(many));
+    assert_eq!(
+        capped["mcp_tools"].as_object().unwrap().len(),
+        geared::MAX_EXEC_TOOLS
+    );
+}
+
 #[test]
 fn other_events_keep_only_the_whitelist_and_counts() {
     // The Stop event has the last message, the transcript and two tasks.

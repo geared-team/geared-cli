@@ -14,6 +14,7 @@ pub mod update;
 
 use features::{ends_with_question, prompt_features};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -482,6 +483,8 @@ fn strip_prompt(event: &Value) -> Value {
 }
 
 /// The session, the tool and the sizes in bytes of the input and output.
+/// The code of an `exec` call (Codex code mode) also gives the MCP tools
+/// that it calls, as `mcp_tools` (`exec_mcp_tools`), when it calls one.
 fn sizes_only(event: &Value) -> Value {
     let input = if event["tool_input"].is_null() {
         &event["command"]
@@ -497,7 +500,59 @@ fn sizes_only(event: &Value) -> Value {
     kept["tool_name"] = event["tool_name"].clone();
     kept["tool_input_bytes"] = json!(text_len(input));
     kept["tool_result_bytes"] = json!(text_len(output));
+    if event["tool_name"] == "exec" {
+        let tools = exec_mcp_tools(input);
+        if !tools.is_empty() {
+            kept["mcp_tools"] = json!(tools);
+        }
+    }
     kept
+}
+
+/// The most MCP tool names that one `exec` call sends.
+pub const MAX_EXEC_TOOLS: usize = 50;
+
+/// The MCP tools that the code in the strings of `value` calls, with the
+/// number of references to each: `tools.mcp__<id>`, `tools["mcp__<id>"]`
+/// and `tools['mcp__<id>']`, where `<id>` has letters, digits and `_`, and
+/// no letter, digit or `_` comes before `tools`. A reference in a comment
+/// or a string literal counts too. The first `MAX_EXEC_TOOLS` names in
+/// sorted order. The code never leaves the machine.
+pub fn exec_mcp_tools(value: &Value) -> BTreeMap<String, usize> {
+    fn scan(value: &Value, found: &mut BTreeMap<String, usize>) {
+        match value {
+            Value::String(code) => {
+                for (at, _) in code.match_indices("tools") {
+                    if word_char(code[..at].chars().last()) {
+                        continue;
+                    }
+                    let rest = &code[at + "tools".len()..];
+                    let (rest, close) = match rest.as_bytes().first() {
+                        Some(b'.') => (&rest[1..], None),
+                        Some(b'[') => match rest.as_bytes().get(1) {
+                            Some(q @ (b'"' | b'\'')) => (&rest[2..], Some(*q as char)),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    let id = &rest[..end];
+                    let closed = close.is_none_or(|q| rest[end..].starts_with(q));
+                    if closed && id.len() > "mcp__".len() && id.starts_with("mcp__") {
+                        *found.entry(id.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| scan(v, found)),
+            Value::Object(map) => map.values().for_each(|v| scan(v, found)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeMap::new();
+    scan(value, &mut found);
+    found.into_iter().take(MAX_EXEC_TOOLS).collect()
 }
 
 /// The fields in `KEPT` and in `extra` that the event has.

@@ -33,6 +33,7 @@ The client reads each event on the machine and sends only the fields that Geared
 - It sends no prompt text. For a prompt it sends only the length and fixed features, such as "has a stack trace".
 - It sends no command text and no tool output. For `git commit` it sends only the commit SHA. For `gh pr create` it sends only the pull request URL.
 - It sends no file content and no assistant text.
+- For an `exec` call, Codex runs the JavaScript of the model, and the hook shows only the tool name `exec`. The client sends `mcp_tools`: the MCP tools that the code calls (`tools.mcp__<id>`, `tools["mcp__<id>"]` or `tools['mcp__<id>']`) and the number of references to each, at most 50 names. A reference in a comment or a string counts too. It sends no code. Without a reference, the event has no `mcp_tools`.
 - At the end of a Claude Code or Codex turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
 
 ### Context sizes
