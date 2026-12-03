@@ -590,8 +590,28 @@ fn turn_ends_and_session_ends_send_the_context_sizes_of_the_transcript() {
         )
     };
 
+    // State files: one of another session from 8 days ago, and one of
+    // another session from now.
+    let states = queue.join("state");
+    fs::create_dir_all(&states).unwrap();
+    let stale = states.join("stale.json");
+    fs::write(&stale, "{}").unwrap();
+    let eight_days = Duration::from_secs(8 * 24 * 60 * 60);
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - eight_days)
+        .unwrap();
+    fs::write(states.join("fresh.json"), "{}").unwrap();
+    let state_files = || fs::read_dir(&states).unwrap().count();
+
     for hook in ["Stop", "SessionEnd"] {
         let entry = queued(hook);
+        // A turn end keeps the progress of the session for the next run,
+        // and a session end removes it. The stale file is gone.
+        assert!(!stale.exists());
+        assert_eq!(state_files(), if hook == "Stop" { 2 } else { 1 });
         let context = &entry["body"]["geared_context"];
         let servers: Vec<&str> = context["mcp_servers"]
             .as_array()

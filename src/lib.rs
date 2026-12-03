@@ -430,16 +430,8 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
     if start {
         event["geared_config"] = config_fingerprint(Path::new(&cwd), &opts.user_home, &opts.agent);
     }
-    // Only names, counts and byte sizes of the transcript leave the machine.
     if end {
-        if let Some(context) = raw["transcript_path"].as_str().and_then(|path| {
-            transcript::read(
-                &opts.agent,
-                Path::new(path),
-                Path::new(&cwd),
-                &opts.user_home,
-            )
-        }) {
+        if let Some(context) = session_context(home, &raw, Path::new(&cwd), opts) {
             event["geared_context"] = context.to_json();
         }
     }
@@ -457,6 +449,48 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
     file.sync_all()?;
     fs::rename(&tmp, &path)?;
     Ok(Some(path))
+}
+
+/// How long the client keeps the transcript progress of a session that
+/// had no turn end since.
+const STATE_DAYS: u64 = 7;
+
+/// The context sizes of the session of a turn end or a session end, from
+/// its transcript (`transcript::read`). Only names, counts and byte sizes of
+/// the transcript leave the machine.
+///
+/// The progress of each session is in `state/<hash>.json` in the client
+/// folder, so each turn end reads only the new part of the transcript. A
+/// session end removes the file of its session, and each run removes the
+/// files older than `STATE_DAYS` days.
+fn session_context(
+    home: &Path,
+    raw: &Value,
+    cwd: &Path,
+    opts: &HookOptions,
+) -> Option<transcript::Context> {
+    let dir = home.join("state");
+    let max_age = Duration::from_secs(STATE_DAYS * 24 * 60 * 60);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let path = raw["transcript_path"].as_str()?;
+    let session = raw["session_id"].as_str()?;
+    let key = format!("{}:{session}", opts.agent);
+    let state = dir.join(format!("{:016x}.json", fnv1a(key.as_bytes())));
+    let context = transcript::read(&opts.agent, Path::new(path), &state, cwd, &opts.user_home);
+    if raw["hook_event_name"] == "SessionEnd" {
+        let _ = fs::remove_file(&state);
+    }
+    context
 }
 
 fn text_len(value: &Value) -> usize {
@@ -788,7 +822,7 @@ fn plugin_skills(home: &Path, plugins: &[String]) -> Vec<Value> {
 }
 
 /// The JSON of a file, or null when the file is missing or is not JSON.
-fn read_json(path: &Path) -> Value {
+pub(crate) fn read_json(path: &Path) -> Value {
     fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
