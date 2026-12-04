@@ -1,10 +1,11 @@
-//! geared install --server URL [--token TOKEN]
+//! geared install [--server URL] [--token TOKEN]
 //!     Saves the server and the token in ~/.geared/config.json and adds the
 //!     Geared hooks to Claude Code, and to Codex when ~/.codex exists.
+//!     Without --server, the server is https://app.geared.team.
 //! geared hook --agent claude_code|codex [--server URL] [--team NAME] [--token TOKEN]
 //!     Reads a hook event on stdin, keeps only the fields that Geared uses
 //!     and queues them. The server and the token come from the flags, else
-//!     from the config. Always exits 0, so the agent never sees an error.
+//!     from the config. Without both, the server is https://app.geared.team. Always exits 0, so the agent never sees an error.
 //! geared sync
 //!     Sends the queued events to the server, with retries.
 //! geared status
@@ -16,12 +17,12 @@
 //! geared version
 //!     Shows the version.
 
-use geared::install::read_config;
+use geared::install::{read_config, DEFAULT_SERVER};
 use geared::update::{self, Updated, VERSION};
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-const USAGE: &str = "usage: geared install --server URL [--token TOKEN] | geared hook --agent AGENT [--server URL] [--team NAME] [--token TOKEN] | geared sync | geared status | geared update | geared version";
+const USAGE: &str = "usage: geared install [--server URL] [--token TOKEN] | geared hook --agent AGENT [--server URL] [--team NAME] [--token TOKEN] | geared sync | geared status | geared update | geared version";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -52,7 +53,7 @@ fn main() {
                 agent: arg(&args, "--agent").unwrap_or_default(),
                 server: arg(&args, "--server")
                     .or_else(|| saved("server"))
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| DEFAULT_SERVER.to_string()),
                 team: arg(&args, "--team"),
                 token: arg(&args, "--token").or_else(|| saved("token")),
                 user_home: geared::user_home(),
@@ -66,9 +67,7 @@ fn main() {
             }
         }
         Some("install") => {
-            let Some(server) = arg(&args, "--server") else {
-                fail(USAGE);
-            };
+            let server = arg(&args, "--server").unwrap_or_else(|| DEFAULT_SERVER.to_string());
             let token = arg(&args, "--token");
             let user_home = geared::user_home();
             match geared::install::install(

@@ -1,4 +1,4 @@
-use geared::install::{geared_hook, hook_events, install, read_config};
+use geared::install::{geared_hook, hook_events, install, read_config, server_url};
 use geared::update::{update, Updated};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -157,6 +157,35 @@ fn install_keeps_other_hooks_and_keys_and_runs_again_without_duplicates() {
     assert_eq!(
         fs::read_to_string(user.join(".claude/settings.json.before-geared")).unwrap(),
         original
+    );
+}
+
+#[test]
+fn install_refuses_a_server_that_is_not_a_url_and_writes_nothing() {
+    let dir = temp_dir("bad-server");
+    let (home, user) = (dir.join("geared"), dir.join("user"));
+    for bad in [
+        "https:://app.geared.team",
+        "app.geared.team",
+        "ftp://app.geared.team",
+        "https://app.geared.team/setup",
+        "https://",
+    ] {
+        assert!(
+            install(&home, &user, &dir.join("geared"), bad, None).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(!home.join("config.json").exists());
+    assert!(!user.join(".claude/settings.json").exists());
+
+    assert_eq!(
+        server_url(" https://app.geared.team/ ").unwrap(),
+        "https://app.geared.team"
+    );
+    assert_eq!(
+        server_url("http://127.0.0.1:4000").unwrap(),
+        "http://127.0.0.1:4000"
     );
 }
 

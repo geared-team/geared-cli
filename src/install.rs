@@ -9,6 +9,26 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// The server when `geared install` and `geared hook` get no `--server`
+/// and the config has none.
+pub const DEFAULT_SERVER: &str = "https://app.geared.team";
+
+/// The server URL without a trailing slash, or an error when it is not an
+/// http or https URL with a host and no path, such as `https:://host`.
+pub fn server_url(server: &str) -> Result<String, String> {
+    let trimmed = server.trim().trim_end_matches('/');
+    let bad = || format!("{server} is not a server URL, such as {DEFAULT_SERVER}");
+    let uri: ureq::http::Uri = trimmed.parse().map_err(|_| bad())?;
+    let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
+    let host_ok = uri.host().is_some_and(|h| !h.is_empty());
+    let path_ok = matches!(uri.path(), "" | "/") && uri.query().is_none();
+    if scheme_ok && host_ok && path_ok {
+        Ok(trimmed.to_string())
+    } else {
+        Err(bad())
+    }
+}
+
 /// The hook events of each agent, as on the Setup page of Geared.
 const SHARED_HOOKS: [&str; 8] = [
     "PostToolUse",
@@ -52,7 +72,8 @@ pub fn install(
     server: &str,
     token: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut config = json!({ "server": server.trim_end_matches('/') });
+    let server = &server_url(server)?;
+    let mut config = json!({ "server": server });
     if let Some(token) = token {
         config["token"] = json!(token);
     }
