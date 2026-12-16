@@ -62,6 +62,7 @@ The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Cod
 geared install --server https://geared.example.com --token gt_...
 geared hook --agent claude_code < event.json
 geared sync
+geared retry
 geared status
 geared update
 geared version
@@ -74,7 +75,23 @@ geared version
 - `geared update` reads `latest.json` of the newest GitHub release (`https://github.com/geared-team/geared-cli/releases/latest/download/latest.json`). When that release is newer than its own, it downloads `geared-<target>` for this OS and CPU from the same release, checks the SHA-256 and renames the file over the binary. When the release is the same, it does nothing. When the release is older, it stops with an error. The binary does not change when a step fails. A Homebrew binary does not change: the command tells you to run `brew upgrade geared-cli`.
 - `geared version` prints the Cargo version and the git commit of the build, for example `0.3.0+1a2b3c4d5e6f`.
 
-The client stores the token with each queued event and sends it as `Authorization: Bearer <token>`. The token decides the team.
+### Codex telemetry
+
+When `~/.codex` exists, `geared install` configures the native Codex logs and metrics exporters in `~/.codex/config.toml`. Restart Codex to load the settings. The client saves the original file as `config.toml.before-geared`. It refuses to replace a different exporter or a header helper.
+
+Codex sends OTLP over HTTP directly to `/v1/logs` and `/v1/metrics`. The installer disables prompt text, agent responses, approval rationales, stream deltas and traces. It sets the tool result limit to zero bytes. The hook queue covers hook events only.
+
+### Delivery
+
+Upgrade the Geared server before you upgrade the client. The client needs `POST /v1/hooks/batch`. An older server that returns HTTP 404 or 405 leaves events pending.
+
+Each hook saves its event in `~/.geared/events.db` and starts a temporary worker. One worker sends up to 100 events per request over a shared HTTP connection. It stops when the queue empties or after a five-minute budget. A later hook or `geared sync` resumes delivery.
+
+The first sync or status check imports older JSON files from `queue/` and `failed/`. The client removes each file only after the SQLite transaction commits. Failed events stay failed. A second import after a crash uses the same event IDs.
+
+The worker removes only events that the server acknowledges. It retries temporary failures with increasing delays of up to 60 seconds. Run `geared status` to see pending, delayed and failed counts and the last error. Delayed events count as pending. Use `geared retry` to resubmit delayed and rejected events after you fix the cause. Invalid files stay in the database for inspection.
+
+The worker checks the configured server and token fingerprint before sending each batch. A changed credential cannot claim older events. Restore the original credentials before you retry. For explicit token overrides and legacy credentials absent from the configuration, the private database stores one credential per destination. Protect this file like `config.json` (mode 0600).
 
 The client connects to the server and to GitHub with TLS through rustls and aws-lc-rs. It offers the post-quantum hybrid key exchange `X25519MLKEM768` first, and `X25519` next. The server chooses the group. To see the group that a server chooses, run `cargo run --example tls_group -- <host>`.
 

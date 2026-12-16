@@ -245,6 +245,22 @@ fn install_adds_the_codex_hooks_only_when_codex_is_there() {
     fs::create_dir_all(user.join(".codex")).unwrap();
     let changed = install(&home, &user, &exe, "http://127.0.0.1:4000", None).unwrap();
     assert_eq!(changed[1], user.join(".codex/hooks.json"));
+    assert_eq!(changed[2], user.join(".codex/config.toml"));
+    let text = fs::read_to_string(&changed[2]).unwrap();
+    let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+    let otel = &doc["otel"];
+    assert_eq!(otel["log_user_prompt"].as_bool(), Some(false));
+    assert_eq!(otel["trace_exporter"].as_str(), Some("none"));
+    assert_eq!(otel["tool_result"]["max_bytes"].as_integer(), Some(0));
+    for (key, signal) in [("exporter", "logs"), ("metrics_exporter", "metrics")] {
+        let http = &otel[key]["otlp-http"];
+        assert_eq!(
+            http["endpoint"].as_str().unwrap(),
+            format!("http://127.0.0.1:4000/v1/{signal}")
+        );
+        assert_eq!(http["protocol"].as_str(), Some("binary"));
+        assert!(http.get("headers").is_none());
+    }
     let commands = geared_commands(&read(&user.join(".codex/hooks.json")));
     let mut events: Vec<&str> = commands.keys().map(String::as_str).collect();
     events.sort();
@@ -255,6 +271,92 @@ fn install_adds_the_codex_hooks_only_when_codex_is_there() {
         commands["Interrupt"],
         vec![format!("{} hook --agent codex", exe.display())]
     );
+}
+
+#[test]
+fn codex_rotates_credentials_and_keeps_the_original_private_backup() {
+    let user = temp_dir("codex-otel");
+    let home = user.join(".geared");
+    fs::create_dir_all(user.join(".codex")).unwrap();
+    let path = user.join(".codex/config.toml");
+    let run = |token| {
+        install(
+            &home,
+            &user,
+            &user.join("geared"),
+            "https://geared.example",
+            token,
+        )
+    };
+    let backup = path.with_added_extension("before-geared");
+    let original = r#"# My settings
+model = "gpt-5" # keep
+[otel]
+environment = 'prod' # keep
+log_user_prompt = true
+[otel.tool_result]
+max_bytes = 2048
+"#;
+    fs::write(&path, original).unwrap();
+    for token in ["gt_old", "gt_new"] {
+        run(Some(token)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(original.split("log_user_prompt").next().unwrap()));
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        let otel = &doc["otel"];
+        assert_eq!(otel["log_user_prompt"].as_bool(), Some(false));
+        assert_eq!(otel["tool_result"]["max_bytes"].as_integer(), Some(0));
+        for key in ["exporter", "metrics_exporter"] {
+            assert_eq!(
+                otel[key]["otlp-http"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap(),
+                format!("Bearer {token}")
+            );
+        }
+    }
+    run(None).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("Bearer"));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    #[cfg(unix)]
+    for file in [path, backup] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn codex_refuses_invalid_toml_and_conflicting_exporters_before_writing() {
+    let user = temp_dir("codex-conflict");
+    let home = user.join(".geared");
+    fs::create_dir_all(user.join(".codex")).unwrap();
+    let path = user.join(".codex/config.toml");
+    let run = |token| {
+        install(
+            &home,
+            &user,
+            &user.join("geared"),
+            "https://geared.example",
+            token,
+        )
+    };
+    for setting in [
+        "[broken",
+        "exporter = { otlp-http = { endpoint = 'https://other/v1/logs', protocol = 'binary' } }",
+        "metrics_exporter = 'statsig'",
+        "trace_exporter = { otlp-grpc = { endpoint = 'https://other' } }",
+        "headers_helper = 'secret-helper'",
+    ] {
+        let original = format!("[otel]\n{setting}\n");
+        fs::write(&path, &original).unwrap();
+        assert!(run(Some("gt_new")).is_err());
+        assert!(!home.join("config.json").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!path.with_added_extension("before-geared").exists());
+    }
 }
 
 #[test]

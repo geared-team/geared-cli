@@ -2,12 +2,14 @@
 //! to a local queue and starts `geared sync` in the background. `geared sync`
 //! sends the queued events to the Geared server and removes each one only
 //! after the server accepted it. A failed send stays in the queue for the
-//! next sync, so an event is lost only when its file is deleted.
+//! next sync. The client keeps rejected events for manual retry.
 //!
 //! The server ignores an event that it already has, so sending an event two
 //! times is safe.
 
 mod features;
+mod queue;
+pub use queue::{retry, status, sync, Status};
 pub mod install;
 pub mod transcript;
 pub mod update;
@@ -16,11 +18,11 @@ use features::{ends_with_question, prompt_features};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::thread::sleep;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The folder of the client: `GEARED_HOME`, or `~/.geared`.
@@ -37,14 +39,6 @@ pub fn user_home() -> PathBuf {
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))
-}
-
-fn queue_dir(home: &Path) -> PathBuf {
-    home.join("queue")
-}
-
-fn failed_dir(home: &Path) -> PathBuf {
-    home.join("failed")
 }
 
 /// Whether a shell command makes a git commit, by the rule of the server:
@@ -379,9 +373,8 @@ fn prompt_origin(text: &str) -> &'static str {
     .map_or("human", |(_, origin)| origin)
 }
 
-/// Queues one hook event. Returns the path of the queued file, or None when
-/// the input is not JSON.
-pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<Option<PathBuf>> {
+/// Queues one hook event. Returns its ID or None for ignored input.
+pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> queue::Result<Option<String>> {
     let Some(mut event) = keep(input) else {
         return Ok(None);
     };
@@ -417,9 +410,6 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
     if let Some(team) = &opts.team {
         headers["x-geared-team"] = json!(team);
     }
-    if let Some(token) = &opts.token {
-        headers["authorization"] = json!(format!("Bearer {token}"));
-    }
     if let Some(repo) = git(&cwd, &["remote", "get-url", "origin"]).and_then(|url| repo_name(&url))
     {
         headers["x-geared-repo"] = json!(repo);
@@ -437,19 +427,7 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> io::Result<O
         }
     }
 
-    let entry = json!({ "server": opts.server, "headers": headers, "body": event });
-    let dir = queue_dir(home);
-    fs::create_dir_all(&dir)?;
-
-    // Write to a temporary name, then rename, so sync never reads half a file.
-    let name = format!("{}-{}", now_nanos(), std::process::id());
-    let tmp = dir.join(format!("{name}.tmp"));
-    let path = dir.join(format!("{name}.json"));
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(entry.to_string().as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, &path)?;
-    Ok(Some(path))
+    queue::enqueue(home, opts, headers, event).map(Some)
 }
 
 /// How long the client keeps the transcript progress of a session that
@@ -1034,69 +1012,6 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-fn now_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
-/// The queued files, oldest first.
-pub fn queued(home: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = fs::read_dir(queue_dir(home))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    files
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Sent {
-    /// The server accepted the event.
-    Accepted,
-    /// The server will never accept the event, for example a 400.
-    Rejected(String),
-    /// Try again later: a network error, a 429 or a 5xx.
-    Retry(String),
-}
-
-/// What to do with the answer of the server: the HTTP status, or the
-/// error when no answer came. A request that cannot be built, such as one
-/// to the server `https`, fails the same way on every try, so it is rejected.
-pub fn outcome(answer: Result<u16, ureq::Error>) -> Sent {
-    match answer {
-        Ok(code) if code < 400 => Sent::Accepted,
-        Ok(code) if code >= 500 || code == 429 => Sent::Retry(format!("HTTP {code}")),
-        Ok(code) => Sent::Rejected(format!("HTTP {code}")),
-        Err(error @ (ureq::Error::Http(_) | ureq::Error::BadUri(_))) => {
-            Sent::Rejected(error.to_string())
-        }
-        Err(error) => Sent::Retry(error.to_string()),
-    }
-}
-
-/// The URL, the headers and the body of the request for a queued entry.
-pub fn request(entry: &Value) -> (String, Vec<(String, String)>, String) {
-    let server = entry["server"].as_str().unwrap_or("").trim_end_matches('/');
-    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
-    if let Some(map) = entry["headers"].as_object() {
-        for (k, v) in map {
-            if let Some(v) = v.as_str() {
-                headers.push((k.clone(), v.to_string()));
-            }
-        }
-    }
-    (
-        format!("{server}/v1/hooks"),
-        headers,
-        entry["body"].to_string(),
-    )
-}
-
 /// The TLS crypto of every connection, to the server and to GitHub: rustls
 /// with aws-lc-rs, which offers the post-quantum key exchange X25519MLKEM768
 /// first.
@@ -1117,31 +1032,6 @@ pub fn agent(connect: Duration, timeout: Duration) -> ureq::Agent {
         .timeout_global(Some(timeout))
         .build()
         .into()
-}
-
-pub fn send(path: &Path, timeout: Duration) -> Sent {
-    let entry: Value = match fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => v,
-        None => return Sent::Rejected("the queued file is not JSON".into()),
-    };
-    let (url, headers, body) = request(&entry);
-    let mut req = agent(timeout, timeout).post(&url);
-    for (k, v) in &headers {
-        req = req.header(k, v);
-    }
-    outcome(match req.send(&body) {
-        Ok(response) => Ok(response.status().as_u16()),
-        Err(ureq::Error::StatusCode(code)) => Ok(code),
-        Err(e) => Err(e),
-    })
-}
-
-/// The wait after one more failure: double the last wait, up to `max`.
-pub fn next_wait(wait: Duration, max: Duration) -> Duration {
-    (wait * 2).min(max)
 }
 
 pub struct SyncOptions {
@@ -1169,116 +1059,4 @@ pub struct SyncResult {
     pub sent: usize,
     pub rejected: usize,
     pub left: usize,
-}
-
-/// Sends the queue in order. Only one sync runs at a time. A rejected event
-/// moves to `failed/`, so it cannot block the queue.
-pub fn sync(home: &Path, opts: &SyncOptions) -> io::Result<SyncResult> {
-    let _lock = match Lock::take(home)? {
-        Some(lock) => lock,
-        None => {
-            return Ok(SyncResult {
-                left: queued(home).len(),
-                ..Default::default()
-            })
-        }
-    };
-    let started = std::time::Instant::now();
-    let mut result = SyncResult::default();
-    let mut wait = opts.first_wait;
-
-    'outer: loop {
-        let files = queued(home);
-        if files.is_empty() {
-            break;
-        }
-        for path in files {
-            loop {
-                match send(&path, opts.timeout) {
-                    Sent::Accepted => {
-                        let _ = fs::remove_file(&path);
-                        let _ = fs::remove_file(home.join("last_error"));
-                        result.sent += 1;
-                        wait = opts.first_wait;
-                        break;
-                    }
-                    Sent::Rejected(reason) => {
-                        fs::create_dir_all(failed_dir(home))?;
-                        let _ = fs::rename(&path, failed_dir(home).join(path.file_name().unwrap()));
-                        note_error(home, &reason);
-                        result.rejected += 1;
-                        break;
-                    }
-                    Sent::Retry(reason) => {
-                        note_error(home, &reason);
-                        if started.elapsed() + wait > opts.budget {
-                            break 'outer;
-                        }
-                        sleep(wait);
-                        wait = next_wait(wait, opts.max_wait);
-                    }
-                }
-            }
-        }
-    }
-
-    result.left = queued(home).len();
-    Ok(result)
-}
-
-fn note_error(home: &Path, reason: &str) {
-    let _ = fs::write(
-        home.join("last_error"),
-        format!("{} {reason}\n", now_nanos() / 1_000_000_000),
-    );
-}
-
-/// A lock file that one sync holds. A lock older than 10 minutes belongs to
-/// a sync that died, so the next sync takes it over.
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(home: &Path) -> io::Result<Option<Lock>> {
-        fs::create_dir_all(home)?;
-        let path = home.join("sync.lock");
-        if let Ok(meta) = fs::metadata(&path) {
-            let stale = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(600));
-            if stale {
-                let _ = fs::remove_file(&path);
-            }
-        }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                let _ = write!(f, "{}", std::process::id());
-                Ok(Some(Lock(path)))
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// The number of queued and failed events, and the last error.
-pub fn status(home: &Path) -> (usize, usize, Option<String>) {
-    let failed = fs::read_dir(failed_dir(home))
-        .map(|rd| rd.count())
-        .unwrap_or(0);
-    let last = fs::read_to_string(home.join("last_error"))
-        .ok()
-        .map(|s| s.trim().to_string());
-    (queued(home).len(), failed, last)
 }

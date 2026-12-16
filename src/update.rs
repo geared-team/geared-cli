@@ -115,6 +115,6 @@ pub fn update(releases: &str, exe: &Path, version: &str, target: &str) -> Result
     Ok(Updated::Replaced(version.into(), new.into()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

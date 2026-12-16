@@ -1,7 +1,6 @@
 use geared::{
-    config_fingerprint, installed_skills, keep, next_wait, outcome, queue_event, queued, repo_name,
-    request, status, sync, HookOptions, Sent, SyncOptions, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES,
-    MAX_NAMES, MAX_SKILLS, MAX_SKILL_NAME,
+    config_fingerprint, installed_skills, keep, queue_event, repo_name, status, sync, HookOptions,
+    SyncOptions, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES, MAX_NAMES, MAX_SKILLS, MAX_SKILL_NAME,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -24,9 +23,9 @@ fn closed_port() -> String {
 
 fn fast() -> SyncOptions {
     SyncOptions {
-        budget: Duration::from_millis(300),
-        first_wait: Duration::from_millis(20),
-        max_wait: Duration::from_millis(40),
+        budget: Duration::from_secs(3),
+        first_wait: Duration::from_secs(30),
+        max_wait: Duration::from_secs(60),
         timeout: Duration::from_secs(2),
     }
 }
@@ -55,8 +54,12 @@ fn opts(server: &str) -> HookOptions {
     }
 }
 
-fn entry(path: &PathBuf) -> Value {
-    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+fn entry(home: &std::path::Path, id: &str) -> Value {
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    let payload: String = db
+        .query_row("SELECT payload FROM events WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    serde_json::from_str(&payload).unwrap()
 }
 
 #[test]
@@ -491,33 +494,6 @@ fn tls_offers_the_post_quantum_key_exchange_first() {
 }
 
 #[test]
-fn decides_from_the_answer_of_the_server() {
-    assert_eq!(outcome(Ok(200)), Sent::Accepted);
-    for code in [500, 502, 503, 429] {
-        assert_eq!(outcome(Ok(code)), Sent::Retry(format!("HTTP {code}")));
-    }
-    for code in [400, 401, 404, 422] {
-        assert_eq!(outcome(Ok(code)), Sent::Rejected(format!("HTTP {code}")));
-    }
-    assert_eq!(
-        outcome(Err(ureq::Error::ConnectionFailed)),
-        Sent::Retry("connection failed".into())
-    );
-}
-
-#[test]
-fn doubles_the_wait_after_each_failure_up_to_the_maximum() {
-    let max = Duration::from_secs(60);
-    let mut wait = Duration::from_secs(1);
-    let mut waits = vec![];
-    for _ in 0..8 {
-        waits.push(wait.as_secs());
-        wait = next_wait(wait, max);
-    }
-    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
-}
-
-#[test]
 fn queues_events_in_order_with_the_headers_of_the_request() {
     let home = temp_home("order");
     let a = queue_event(
@@ -534,23 +510,22 @@ fn queues_events_in_order_with_the_headers_of_the_request() {
     )
     .unwrap()
     .unwrap();
-    // A file that a crash left half written has the .tmp name, so sync skips it.
-    fs::write(home.join("queue").join("0-1.tmp"), "{\"half").unwrap();
-
-    assert_eq!(queued(&home), [a.clone(), b]);
-
-    let (url, headers, body) = request(&entry(&a));
-    assert_eq!(url, "http://geared:4000/v1/hooks");
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    };
-    assert_eq!(header("content-type"), Some("application/json"));
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    let mut query = db.prepare("SELECT id FROM events ORDER BY rowid").unwrap();
+    assert_eq!(
+        query
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        [a.clone(), b]
+    );
+    let stored = entry(&home, &a);
+    assert!(!stored.to_string().contains("gt_abc"));
+    let header = |name: &str| stored["headers"][name].as_str();
     assert_eq!(header("x-geared-agent"), Some("claude_code"));
     assert_eq!(header("x-geared-team"), Some("platform"));
-    assert_eq!(header("authorization"), Some("Bearer gt_abc"));
+    let body = stored["body"].to_string();
     // Unix milliseconds: 13 digits until the year 2286.
     let time = header("x-geared-time").unwrap().parse::<u64>().unwrap();
     assert!((1_700_000_000_000..10_000_000_000_000).contains(&time));
@@ -567,7 +542,7 @@ fn queues_session_starts_with_a_config_fingerprint() {
     let path = queue_event(&home, &start.to_string(), &opts("http://x"))
         .unwrap()
         .unwrap();
-    let entry = entry(&path);
+    let entry = entry(&home, &path);
     let hash = format!("{:016x}", geared::fnv1a(b"Use mix test."));
     // The Geared server computes the same hash of the skill names of older
     // clients.
@@ -599,6 +574,7 @@ fn turn_ends_and_session_ends_send_the_context_sizes_of_the_transcript() {
     let queued = |hook: &str| {
         let event = json!({ "session_id": "s1", "hook_event_name": hook, "cwd": home, "transcript_path": transcript, "prompt": "secret" });
         entry(
+            &queue,
             &queue_event(&queue, &event.to_string(), &options)
                 .unwrap()
                 .unwrap(),
@@ -660,6 +636,7 @@ fn turn_ends_and_session_ends_send_the_context_sizes_of_the_transcript() {
         ..opts("http://x")
     };
     let entry = entry(
+        &queue,
         &queue_event(&queue, &event.to_string(), &codex)
             .unwrap()
             .unwrap(),
@@ -1042,7 +1019,7 @@ fn a_queued_session_start_sends_no_file_content_secret_or_path() {
     let path = queue_event(&queue, &start.to_string(), &options)
         .unwrap()
         .unwrap();
-    let entry = entry(&path);
+    let entry = entry(&queue, &path);
 
     assert_eq!(entry["headers"]["x-geared-repo"], "github.com/acme/api");
     // The repository root and the session folder are one folder, also when
@@ -1109,12 +1086,12 @@ fn leaves_events_in_the_queue_when_the_server_is_down() {
     let result = sync(&home, &fast()).unwrap();
 
     assert_eq!((result.sent, result.rejected, result.left), (0, 0, 1));
-    assert!(path.exists());
-    assert!(status(&home).2.unwrap().contains("Connection refused"));
+    assert!(entry(&home, &path)["body"].is_object());
+    assert!(status(&home).unwrap().delayed == 1);
 }
 
 #[test]
-fn moves_a_rejected_event_to_the_failed_folder_and_goes_on_with_the_next() {
+fn imports_corrupt_files_as_failed_and_continues() {
     let home = temp_home("reject");
     fs::create_dir_all(home.join("queue")).unwrap();
     // The oldest file is not JSON, so the server can never accept it.
@@ -1124,8 +1101,16 @@ fn moves_a_rejected_event_to_the_failed_folder_and_goes_on_with_the_next() {
     let result = sync(&home, &fast()).unwrap();
 
     assert_eq!((result.sent, result.rejected, result.left), (0, 1, 1));
-    assert!(home.join("failed").join("0-1.json").exists());
-    assert_eq!(status(&home).1, 1);
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT payload FROM events WHERE id='queue-0-1.json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bytes, b"not json");
+    assert_eq!(status(&home).unwrap().failed, 1);
 }
 
 #[test]
@@ -1139,36 +1124,24 @@ fn rejects_an_event_queued_for_a_server_that_is_not_a_url() {
     let result = sync(&home, &fast()).unwrap();
 
     assert_eq!((result.sent, result.rejected, result.left), (0, 1, 1));
-    assert!(next.exists());
-    assert!(status(&home).2.unwrap().contains("Connection refused"));
+    assert!(entry(&home, &next)["body"].is_object());
+    assert!(status(&home).unwrap().delayed == 1);
 }
 
 #[test]
-fn a_second_sync_waits_for_the_first_unless_its_lock_is_stale() {
+fn an_old_lock_still_excludes_a_second_worker_until_the_first_exits() {
     let home = temp_home("lock");
-    fs::write(home.join("sync.lock"), "1").unwrap();
     queue_event(&home, &event("git commit -m x"), &opts(&closed_port())).unwrap();
-
-    let result = sync(&home, &fast()).unwrap();
-
-    assert_eq!((result.sent, result.left), (0, 1));
-    assert!(home.join("sync.lock").exists());
-    assert_eq!(status(&home).2, None);
-
-    // A lock older than 10 minutes belongs to a sync that died.
-    let eleven_minutes_ago = SystemTime::now() - Duration::from_secs(660);
-    fs::File::options()
-        .write(true)
-        .open(home.join("sync.lock"))
-        .unwrap()
-        .set_modified(eleven_minutes_ago)
+    let lock = fs::File::create(home.join("worker.lock")).unwrap();
+    lock.lock().unwrap();
+    lock.set_modified(SystemTime::now() - Duration::from_secs(3600))
         .unwrap();
-
-    let result = sync(&home, &fast()).unwrap();
-
-    assert_eq!(result.left, 1);
-    assert!(status(&home).2.is_some());
-    assert!(!home.join("sync.lock").exists());
+    assert_eq!(sync(&home, &fast()).unwrap().left, 1);
+    assert_eq!(status(&home).unwrap().last_error, None);
+    lock.unlock().unwrap();
+    drop(lock);
+    assert_eq!(sync(&home, &fast()).unwrap().left, 1);
+    assert!(status(&home).unwrap().last_error.is_some());
 }
 
 /// Sends a hook event to a real Geared server. Start one, then run
@@ -1193,5 +1166,163 @@ fn a_real_server_accepts_a_queued_event() {
     let result = sync(&home, &fast()).unwrap();
 
     assert_eq!((result.sent, result.rejected, result.left), (1, 0, 0));
-    assert_eq!(status(&home), (0, 0, None));
+    assert_eq!(status(&home).unwrap(), geared::Status::default());
+}
+
+#[test]
+fn import_is_idempotent_and_preserves_failed_events_and_unfinished_writes() {
+    let home = temp_home("migration");
+    let legacy=json!({"server":"http://example.invalid","headers":{"authorization":"Bearer old"},"body":{"session_id":"legacy"}}).to_string();
+    fs::create_dir(home.join("queue")).unwrap();
+    fs::create_dir(home.join("failed")).unwrap();
+    fs::write(home.join("queue/1.json"), &legacy).unwrap();
+    fs::write(home.join("queue/2.json"), "[]").unwrap();
+    fs::write(home.join("queue/3.tmp"), "unfinished").unwrap();
+    fs::write(home.join("failed/4.json"), &legacy).unwrap();
+    for _ in 0..2 {
+        let s = status(&home).unwrap();
+        assert_eq!((s.queued, s.failed), (1, 2));
+        assert!(!home.join("queue/1.json").exists());
+        assert!(home.join("queue/3.tmp").exists());
+        assert_eq!(
+            entry(&home, "failed-4.json")["body"]["session_id"],
+            "legacy"
+        );
+        assert_eq!(entry(&home, "queue-1.json")["headers"], json!({}));
+        // Simulate a crash after the database commit but before the unlink.
+        fs::write(home.join("queue/1.json"), &legacy).unwrap();
+    }
+}
+
+#[test]
+fn a_new_account_cannot_claim_an_old_accounts_events() {
+    let home = temp_home("rotate");
+    let url = closed_port();
+    let save = |token: &str| {
+        fs::write(
+            home.join("config.json"),
+            json!({"server":url,"token":token}).to_string(),
+        )
+        .unwrap()
+    };
+    save("gt_abc");
+    queue_event(&home, &event("git commit -m a"), &opts(&url)).unwrap();
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    let auth: String = db
+        .query_row("SELECT auth FROM destinations", [], |r| r.get(0))
+        .unwrap();
+    assert!(!auth.contains("gt_abc"));
+    save("gt_other");
+    let r = sync(&home, &fast()).unwrap();
+    assert_eq!((r.rejected, r.left), (1, 0));
+    save("gt_abc");
+    let r = geared::retry(&home, &fast()).unwrap();
+    assert_eq!((r.rejected, r.left), (0, 1));
+}
+
+#[test]
+fn a_batch_retries_only_unacknowledged_ids_and_keeps_rejections() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let home = temp_home("partial");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let ids: Vec<_> = (0..3)
+        .map(|_| {
+            queue_event(&home, &event("git commit -m a"), &opts(&url))
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let server = std::thread::spawn(move || {
+        // Both requests must use this one connection.
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        for pass in 0..2 {
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).unwrap(), 0);
+            }
+            let lower = headers.to_lowercase();
+            assert!(lower.starts_with("post /v1/hooks/batch "));
+            assert!(lower.contains("authorization: bearer gt_abc\r\n"));
+            let size = lower
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut buf = vec![0; size];
+            stream.read_exact(&mut buf).unwrap();
+            let data: Value = serde_json::from_slice(&buf).unwrap();
+            assert!(!data.to_string().contains("gt_abc"));
+            let received: Vec<_> = data["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str().unwrap())
+                .collect();
+            let reply = if pass == 0 {
+                assert_eq!(received, ids);
+                json!({"accepted":[ids[0]],"rejected":[ids[1]]})
+            } else {
+                assert_eq!(received, [&ids[2]]);
+                json!({"accepted":[ids[2]],"rejected":[]})
+            }
+            .to_string();
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+        }
+    });
+    let result = sync(
+        &home,
+        &SyncOptions {
+            budget: Duration::from_secs(2),
+            first_wait: Duration::from_millis(10),
+            ..fast()
+        },
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!((result.sent, result.rejected, result.left), (2, 1, 0));
+    assert_eq!(status(&home).unwrap().failed, 1);
+}
+
+#[test]
+fn concurrent_hooks_initialize_one_database_and_keep_every_event() {
+    let home = temp_home("burst");
+    let jobs: Vec<_> = (0..16)
+        .map(|i| {
+            let dir = home.clone();
+            std::thread::spawn(move || {
+                let json = json!({"session_id":i.to_string(),"hook_event_name":"Stop"});
+                queue_event(&dir, &json.to_string(), &opts("http://localhost:4000"))
+                    .unwrap()
+                    .unwrap()
+            })
+        })
+        .collect();
+    for job in jobs {
+        job.join().unwrap();
+    }
+    assert_eq!(status(&home).unwrap().queued, 16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(home.join("events.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }

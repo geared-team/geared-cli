@@ -7,9 +7,11 @@ license = "Apache-2.0"
 
 [dependencies]
 aws-lc-rs = "1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 # aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]

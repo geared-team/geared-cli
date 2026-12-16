@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use toml_edit::{value, DocumentMut, InlineTable, Item, TableLike};
 
 /// The server when `geared install` and `geared hook` get no `--server`
 /// and the config has none.
@@ -73,6 +74,12 @@ pub fn install(
     token: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
     let server = &server_url(server)?;
+    let codex = user_home.join(".codex");
+    let toml = codex.join("config.toml");
+    let telemetry = codex
+        .is_dir()
+        .then(|| prepare_codex(&toml, server, token))
+        .transpose()?;
     let mut config = json!({ "server": server });
     if let Some(token) = token {
         config["token"] = json!(token);
@@ -93,8 +100,7 @@ pub fn install(
     )?;
     changed.push(settings);
 
-    let codex = user_home.join(".codex");
-    if codex.is_dir() {
+    if let Some((original, updated)) = telemetry {
         let hooks = codex.join("hooks.json");
         merge_hooks(
             &hooks,
@@ -103,8 +109,122 @@ pub fn install(
             &[],
         )?;
         changed.push(hooks);
+        save_codex(&toml, original, &updated)?;
+        changed.push(toml);
     }
     Ok(changed)
+}
+
+fn prepare_codex(
+    path: &Path,
+    server: &str,
+    token: Option<&str>,
+) -> Result<(Option<String>, String), String> {
+    let shown = path.display();
+    if path.is_symlink() {
+        return Err(format!(
+            "cannot replace the symbolic link {shown} with a file that contains a token"
+        ));
+    }
+    let original = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {shown}: {e}")),
+    };
+    let mut doc = original
+        .as_deref()
+        .unwrap_or_default()
+        .parse::<DocumentMut>()
+        .map_err(|_| format!("invalid TOML in {shown}"))?;
+    let otel = doc
+        .entry("otel")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| format!("expected an otel table in {shown}"))?;
+    let conflict = |key: &str| format!("cannot replace existing otel.{key} in {shown}");
+    if otel.contains_key("headers_helper") {
+        return Err(conflict("headers_helper"));
+    }
+    if otel
+        .get("trace_exporter")
+        .is_some_and(|v| v.as_str() != Some("none"))
+    {
+        return Err(conflict("trace_exporter"));
+    }
+    for (key, signal) in [("exporter", "logs"), ("metrics_exporter", "metrics")] {
+        let endpoint = format!("{server}/v1/{signal}");
+        if otel.get(key).is_some_and(|v| v.as_str() == Some("none")) {
+            otel.remove(key);
+        }
+        let exporter = subtable(otel, key).ok_or_else(|| conflict(key))?;
+        if !exporter.is_empty()
+            && (exporter.len() != 1
+                || exporter
+                    .get("otlp-http")
+                    .and_then(|http| http.get("endpoint"))
+                    .and_then(Item::as_str)
+                    != Some(&endpoint))
+        {
+            return Err(conflict(key));
+        }
+        let http = subtable(exporter, "otlp-http").ok_or_else(|| conflict(key))?;
+        http.insert("endpoint", value(endpoint));
+        http.insert("protocol", value("binary"));
+        let token = token.filter(|t| !t.is_empty());
+        if token.is_some() || http.contains_key("headers") {
+            let headers = subtable(http, "headers").ok_or_else(|| conflict(key))?;
+            let auth: Vec<_> = headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(k, _)| k.to_owned())
+                .collect();
+            for name in auth {
+                headers.remove(&name);
+            }
+            if let Some(token) = token {
+                headers.insert("Authorization", value(format!("Bearer {token}")));
+            } else if headers.is_empty() {
+                http.remove("headers");
+            }
+        }
+    }
+    otel.insert("trace_exporter", value("none"));
+    for key in [
+        "log_user_prompt",
+        "log_agent_responses",
+        "log_guardian_assessments",
+        "log_sse_deltas",
+    ] {
+        otel.insert(key, value(false));
+    }
+    subtable(otel, "tool_result")
+        .ok_or_else(|| conflict("tool_result"))?
+        .insert("max_bytes", value(0));
+
+    Ok((original, doc.to_string()))
+}
+
+fn save_codex(path: &Path, original: Option<String>, updated: &str) -> Result<(), String> {
+    let shown = path.display();
+    if let Some(text) = original {
+        let backup = path.with_added_extension("before-geared");
+        if !backup
+            .try_exists()
+            .map_err(|e| format!("cannot check {}: {e}", backup.display()))?
+        {
+            write_atomic(&backup, text.as_bytes(), Some(0o600))
+                .map_err(|e| format!("cannot save {}: {e}", backup.display()))?;
+        }
+    }
+    write_atomic(path, updated.as_bytes(), Some(0o600))
+        .map_err(|e| format!("cannot write {shown}: {e}"))
+}
+
+fn subtable<'a>(parent: &'a mut dyn TableLike, key: &str) -> Option<&'a mut dyn TableLike> {
+    parent
+        .entry(key)
+        .or_insert_with(|| value(InlineTable::new()))
+        .as_table_like_mut()
 }
 
 /// The Claude Code telemetry variables, as on the Setup page of Geared:
