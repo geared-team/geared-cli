@@ -1,11 +1,11 @@
 //! geared install [--server URL] [--token TOKEN]
 //!     Saves the server and the token in ~/.geared/config.json and adds the
 //!     Geared hooks to Claude Code, and to Codex when ~/.codex exists.
-//!     Without --server, the server is https://app.geared.team.
+//!     Without --server, the server is https://ingest.geared.team.
 //! geared hook --agent claude_code|codex [--server URL] [--team NAME] [--token TOKEN]
 //!     Reads a hook event on stdin, keeps only the fields that Geared uses
 //!     and queues them. The server and the token come from the flags, else
-//!     from the config. Without both, the server is https://app.geared.team. Always exits 0, so the agent never sees an error.
+//!     from the config. Without both, the server is https://ingest.geared.team. Always exits 0, so the agent never sees an error.
 //! geared sync
 //!     Sends the queued events to the server, with retries.
 //! geared retry

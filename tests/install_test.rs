@@ -575,3 +575,49 @@ fn update_from_homebrew_changes_nothing_and_names_brew_upgrade() {
     fs::copy(&exe, &plain).unwrap();
     assert_eq!(geared::install::homebrew_prefix(&plain), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn install_uses_the_ingest_host_for_hooks_and_both_exporters() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_geared"));
+    for (case, args, expected) in [
+        ("default", vec!["install"], "https://ingest.geared.team"),
+        ("upgrade", vec!["install"], "https://ingest.geared.team"),
+        (
+            "explicit",
+            vec!["install", "--server", "https://self.example"],
+            "https://self.example",
+        ),
+    ] {
+        let user = temp_dir(case);
+        fs::create_dir(user.join(".codex")).unwrap();
+        if case == "upgrade" {
+            assert!(run(
+                exe,
+                &user,
+                &["install", "--server", "https://app.geared.team"]
+            )
+            .status
+            .success());
+        }
+        let output = run(exe, &user, &args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(read(&user.join(".geared/config.json"))["server"], expected);
+        assert_eq!(
+            read(&user.join(".claude/settings.json"))["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"],
+            expected
+        );
+        let config = fs::read_to_string(user.join(".codex/config.toml"))
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        for (key, signal) in [("exporter", "logs"), ("metrics_exporter", "metrics")] {
+            assert_eq!(
+                config["otel"][key]["otlp-http"]["endpoint"]
+                    .as_str()
+                    .unwrap(),
+                format!("{expected}/v1/{signal}")
+            );
+        }
+    }
+}

@@ -12,7 +12,7 @@ use toml_edit::{value, DocumentMut, InlineTable, Item, TableLike};
 
 /// The server when `geared install` and `geared hook` get no `--server`
 /// and the config has none.
-pub const DEFAULT_SERVER: &str = "https://app.geared.team";
+pub const DEFAULT_SERVER: &str = "https://ingest.geared.team";
 
 /// The server URL without a trailing slash, or an error when it is not an
 /// http or https URL with a host and no path, such as `https:://host`.
@@ -157,15 +157,17 @@ fn prepare_codex(
             otel.remove(key);
         }
         let exporter = subtable(otel, key).ok_or_else(|| conflict(key))?;
-        if !exporter.is_empty()
-            && (exporter.len() != 1
-                || exporter
-                    .get("otlp-http")
-                    .and_then(|http| http.get("endpoint"))
-                    .and_then(Item::as_str)
-                    != Some(&endpoint))
-        {
-            return Err(conflict(key));
+        if !exporter.is_empty() {
+            let current = exporter
+                .get("otlp-http")
+                .and_then(|http| http.get("endpoint"))
+                .and_then(Item::as_str)
+                .ok_or_else(|| conflict(key))?;
+            let previous_default = server == DEFAULT_SERVER
+                && current == format!("https://app.geared.team/v1/{signal}");
+            if exporter.len() != 1 || (current != endpoint && !previous_default) {
+                return Err(conflict(key));
+            }
         }
         let http = subtable(exporter, "otlp-http").ok_or_else(|| conflict(key))?;
         http.insert("endpoint", value(endpoint));
