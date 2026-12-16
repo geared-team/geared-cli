@@ -31,7 +31,7 @@ pub fn server_url(server: &str) -> Result<String, String> {
 }
 
 /// The hook events of each agent, as on the Setup page of Geared.
-const SHARED_HOOKS: [&str; 8] = [
+const SHARED_HOOKS: [&str; 11] = [
     "PostToolUse",
     "UserPromptSubmit",
     "Stop",
@@ -40,12 +40,14 @@ const SHARED_HOOKS: [&str; 8] = [
     "SubagentStart",
     "SubagentStop",
     "PermissionRequest",
+    "Interrupt",
+    "PreCompact",
+    "PostCompact",
 ];
 
 pub fn hook_events(agent: &str) -> Vec<&'static str> {
     let extra: &[&str] = match agent {
-        "claude_code" => &["Notification", "PostToolUseFailure"],
-        "codex" => &["Interrupt"],
+        "claude_code" => &["Notification", "PostToolUseFailure", "StopFailure"],
         _ => &[],
     };
     SHARED_HOOKS.iter().chain(extra).copied().collect()

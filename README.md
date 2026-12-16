@@ -35,7 +35,7 @@ The client reads each event on the machine and sends only the fields that Geared
 - It sends no prompt text. For a prompt it sends only the length and fixed features, such as "has a stack trace".
 - It sends no command text and no tool output. For `git commit` it sends only the commit SHA. For `gh pr create` it sends only the pull request URL.
 - It sends no file content and no assistant text.
-- For an `exec` call, Codex runs the JavaScript of the model, and the hook shows only the tool name `exec`. The client sends `mcp_tools`: the MCP tools that the code calls (`tools.mcp__<id>`, `tools["mcp__<id>"]` or `tools['mcp__<id>']`) and the number of references to each, at most 50 names. A reference in a comment or a string counts too. It sends no code. Without a reference, the event has no `mcp_tools`.
+- For an `exec` call in `PostToolUse`, Codex runs the JavaScript of the model, and the hook shows only the tool name `exec`. The client sends `mcp_tools`: the MCP tools that the code calls (`tools.mcp__<id>`, `tools["mcp__<id>"]` or `tools['mcp__<id>']`) and the number of references to each, at most 50 names. A reference in a comment or a string counts too. It sends no code. Without a reference, the event has no `mcp_tools`.
 - At the end of a Claude Code or Codex turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
 
 ### Context sizes
@@ -75,7 +75,29 @@ geared version
 - Without `--server`, `geared install` uses `https://ingest.geared.team`. A self-hosted server needs `--server`. `geared install` refuses a server that is not an http or https URL with a host and no path, such as `https:://host`, and changes no file.
 - `geared hook` reads the server and the token from the config. The `--server` and `--token` flags of older installs still work and win over the config. `--team` sets the team only on a server without tokens.
 - `geared update` reads `latest.json` of the newest GitHub release (`https://github.com/geared-team/geared-cli/releases/latest/download/latest.json`). When that release is newer than its own, it downloads `geared-<target>` for this OS and CPU from the same release, checks the SHA-256 and renames the file over the binary. When the release is the same, it does nothing. When the release is older, it stops with an error. The binary does not change when a step fails. A Homebrew binary does not change: the command tells you to run `brew upgrade geared-cli`.
-- `geared version` prints the Cargo version and the git commit of the build, for example `0.4.0+1a2b3c4d5e6f`.
+- `geared version` prints the Cargo version and the git commit of the build, for example `0.5.0+1a2b3c4d5e6f`.
+
+### Default hooks
+
+Run `geared install` again after an upgrade. Restart the agents to load the changes.
+
+Geared installs 11 hooks for [Codex](https://developers.openai.com/codex/hooks/) and 14 hooks for [Claude Code](https://code.claude.com/docs/en/hooks).
+
+- Both agents use `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`, `PreCompact` and `PostCompact`.
+- Claude Code also uses `Notification`, `PostToolUseFailure` and `StopFailure`.
+
+#### Interrupt, failure and compaction events
+
+Each event below includes `hook_event_name`. The client keeps `session_id`, `prompt_id`, `turn_id`, `agent_id`, `agent_type` and `model` only when they are strings. It accepts `default`, `plan`, `acceptEdits`, `auto`, `dontAsk` and `bypassPermissions` for `permission_mode`.
+
+| Event | Additional JSON field | Accepted strings |
+| --- | --- | --- |
+| `Interrupt` | `source` | `user`, `session`, `system` |
+| `Interrupt` | `reason` | `stop`, `permission_denied`, `rewind`, `other` |
+| `StopFailure` | `error` | `rate_limit`, `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `invalid_request`, `model_not_found`, `server_error`, `max_output_tokens`, `cloud_credential_error`, `unknown` |
+| `PreCompact`, `PostCompact` | `trigger` | `manual`, `auto` |
+
+The client omits missing fields, nulls, values of the wrong type and unrecognized categories. It sends no other input fields for these events. Error details, assistant messages, compaction instructions and summaries stay on the machine.
 
 ### Codex telemetry
 

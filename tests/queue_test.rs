@@ -1326,3 +1326,55 @@ fn concurrent_hooks_initialize_one_database_and_keep_every_event() {
         );
     }
 }
+
+#[test]
+fn compaction_only_keeps_known_triggers_and_session_metadata() {
+    for (hook, trigger) in [("PreCompact", "manual"), ("PostCompact", "auto")] {
+        let mut event = json!({"hook_event_name":hook, "trigger":trigger, "model":"m",
+            "turn_id":"t", "session_id":"s", "agent_id":"a", "agent_type":"worker"});
+        let expected = event.clone();
+        event["custom_instructions"] = json!("secret");
+        event["compact_summary"] = json!("secret");
+        event["thread_id"] = json!("secret");
+        event["source"] = json!("secret");
+        assert_eq!(keep(&event.to_string()).unwrap(), expected);
+        event["trigger"] = json!("secret");
+        assert!(keep(&event.to_string()).unwrap().get("trigger").is_none());
+    }
+}
+
+#[test]
+fn interrupt_keeps_only_known_sources_and_reasons() {
+    for (source, reason) in [
+        ("user", "stop"),
+        ("session", "rewind"),
+        ("system", "permission_denied"),
+        ("user", "other"),
+    ] {
+        let event = json!({"hook_event_name":"Interrupt", "source":source, "reason":reason, "via":"client", "last_assistant_message":"secret"});
+        assert_eq!(
+            keep(&event.to_string()).unwrap(),
+            json!({"hook_event_name":"Interrupt", "source":source, "reason":reason})
+        );
+    }
+    let event = json!({"hook_event_name":"Interrupt", "source":"secret", "reason":{"text":"secret"}, "error":"rate_limit"});
+    assert_eq!(
+        keep(&event.to_string()).unwrap(),
+        json!({"hook_event_name":"Interrupt"})
+    );
+}
+
+#[test]
+fn stop_failure_keeps_the_category_without_error_or_response_text() {
+    let mut event = json!({"hook_event_name":"StopFailure", "prompt_id":"p", "error":"rate_limit",
+        "error_details":"secret", "last_assistant_message":"secret", "source":"secret", "reason":"stop"});
+    assert_eq!(
+        keep(&event.to_string()).unwrap(),
+        json!({"hook_event_name":"StopFailure", "prompt_id":"p", "error":"rate_limit"})
+    );
+    event["error"] = json!("secret");
+    assert_eq!(
+        keep(&event.to_string()).unwrap(),
+        json!({"hook_event_name":"StopFailure", "prompt_id":"p"})
+    );
+}

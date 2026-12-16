@@ -111,8 +111,12 @@ fn install_keeps_other_hooks_and_keys_and_runs_again_without_duplicates() {
             "SubagentStart",
             "SubagentStop",
             "PermissionRequest",
+            "Interrupt",
+            "PreCompact",
+            "PostCompact",
             "Notification",
-            "PostToolUseFailure"
+            "PostToolUseFailure",
+            "StopFailure"
         ]
     );
 
@@ -243,6 +247,16 @@ fn install_adds_the_codex_hooks_only_when_codex_is_there() {
     assert!(!user.join(".claude/settings.json.before-geared").exists());
 
     fs::create_dir_all(user.join(".codex")).unwrap();
+    let hooks = user.join(".codex/hooks.json");
+    let guard = json!({"matcher":"shell", "hooks":[{"type":"command","command":"guard.sh"}]});
+    let legacy = json!({"hooks":[{"type":"command","command":"geared hook --agent codex"}]});
+    let old = json!({"hooks":{
+        "PreToolUse":[guard, legacy],
+        "PreModelRequest":[legacy],
+        "PostModelRequest":[legacy],
+        "Interrupt":[{"hooks":[{"type":"command","command":"geared hook --agent codex --server http://old"}]}]
+    }});
+    fs::write(&hooks, old.to_string()).unwrap();
     let changed = install(&home, &user, &exe, "http://127.0.0.1:4000", None).unwrap();
     assert_eq!(changed[1], user.join(".codex/hooks.json"));
     assert_eq!(changed[2], user.join(".codex/config.toml"));
@@ -261,16 +275,34 @@ fn install_adds_the_codex_hooks_only_when_codex_is_there() {
         assert_eq!(http["protocol"].as_str(), Some("binary"));
         assert!(http.get("headers").is_none());
     }
-    let commands = geared_commands(&read(&user.join(".codex/hooks.json")));
-    let mut events: Vec<&str> = commands.keys().map(String::as_str).collect();
-    events.sort();
-    let mut expected = hook_events("codex");
-    expected.sort();
-    assert_eq!(events, expected);
-    assert_eq!(
-        commands["Interrupt"],
-        vec![format!("{} hook --agent codex", exe.display())]
-    );
+    let upgraded = read(&hooks);
+    assert_eq!(upgraded["hooks"]["PreToolUse"], json!([guard]));
+    let commands = geared_commands(&upgraded);
+    let expected = [
+        "PostToolUse",
+        "UserPromptSubmit",
+        "Stop",
+        "SessionStart",
+        "SessionEnd",
+        "SubagentStart",
+        "SubagentStop",
+        "PermissionRequest",
+        "Interrupt",
+        "PreCompact",
+        "PostCompact",
+    ];
+    assert_eq!(commands.len(), expected.len() + 1);
+    for event in expected {
+        assert_eq!(
+            commands[event],
+            [format!("{} hook --agent codex", exe.display())],
+            "{event}"
+        );
+    }
+    let first = fs::read(&hooks).unwrap();
+    install(&home, &user, &exe, "http://127.0.0.1:4000", None).unwrap();
+    assert_eq!(fs::read(&hooks).unwrap(), first);
+    assert_eq!(read(&user.join(".codex/hooks.json.before-geared")), old);
 }
 
 #[test]

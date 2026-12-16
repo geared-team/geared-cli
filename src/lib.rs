@@ -237,20 +237,19 @@ const KEPT: [&str; 11] = [
     "permission_mode",
 ];
 
+const PERMISSION_MODES: &[&str] = &[
+    "default",
+    "plan",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+
 /// Fields that hold a value from a fixed list of the agent. The client sends
 /// any other value as `other`, so a field can never carry free text.
 const ENUMS: [(&str, &[&str]); 3] = [
-    (
-        "permission_mode",
-        &[
-            "default",
-            "plan",
-            "acceptEdits",
-            "auto",
-            "dontAsk",
-            "bypassPermissions",
-        ],
-    ),
+    ("permission_mode", PERMISSION_MODES),
     (
         "notification_type",
         &[
@@ -269,24 +268,74 @@ const ENUMS: [(&str, &[&str]); 3] = [
 /// is not JSON. A prompt keeps only its length, its origin and the features
 /// of `prompt_features`. A tool call keeps only its name and sizes, unless
 /// it is a commit or a pull request, where it keeps only the SHA or the
-/// URLs (`shell_facts`). Any other event keeps the fields in `KEPT`, the
+/// URLs (`shell_facts`). Interrupt, failure and compaction hooks
+/// use separate field lists. Other events keep the fields in `KEPT`, the
 /// extra fields of its kind, and counts instead of lists.
 pub fn keep(input: &str) -> Option<Value> {
     let event: Value = serde_json::from_str(input).ok()?;
     let hook = event["hook_event_name"].as_str().unwrap_or("");
-    let tool = matches!(
-        hook,
-        "PostToolUse" | "AfterTool" | "postToolUse" | "afterShellExecution"
-    );
-    let command = command_of(&event);
     Some(match hook {
         "UserPromptSubmit" | "BeforeAgent" | "beforeSubmitPrompt" => strip_prompt(&event),
-        _ if tool && (commit_command(&command) || pr_command(&command)) => {
-            shell_facts(&event, &command)
+        "PostToolUse" | "AfterTool" | "postToolUse" | "afterShellExecution" => {
+            let command = command_of(&event);
+            if commit_command(&command) || pr_command(&command) {
+                shell_facts(&event, &command)
+            } else {
+                sizes_only(&event)
+            }
         }
-        _ if tool => sizes_only(&event),
+        "Interrupt" => hook_metadata(
+            &event,
+            &[
+                ("source", &["user", "session", "system"]),
+                ("reason", &["stop", "permission_denied", "rewind", "other"]),
+            ],
+        ),
+        "StopFailure" => hook_metadata(
+            &event,
+            &[(
+                "error",
+                &[
+                    "rate_limit",
+                    "authentication_failed",
+                    "oauth_org_not_allowed",
+                    "account_on_hold",
+                    "billing_error",
+                    "invalid_request",
+                    "model_not_found",
+                    "server_error",
+                    "max_output_tokens",
+                    "cloud_credential_error",
+                    "unknown",
+                ],
+            )],
+        ),
+        "PreCompact" | "PostCompact" => hook_metadata(&event, &[("trigger", &["manual", "auto"])]),
         _ => keep_other(&event, hook),
     })
+}
+
+fn hook_metadata(event: &Value, enums: &[(&str, &[&str])]) -> Value {
+    let mut kept = json!({});
+    for key in [
+        "hook_event_name",
+        "session_id",
+        "prompt_id",
+        "turn_id",
+        "agent_id",
+        "agent_type",
+        "model",
+    ] {
+        if let Some(value) = event[key].as_str() {
+            kept[key] = json!(value);
+        }
+    }
+    for &(key, allowed) in enums.iter().chain(&[("permission_mode", PERMISSION_MODES)]) {
+        if let Some(value) = event[key].as_str().filter(|v| allowed.contains(v)) {
+            kept[key] = json!(value);
+        }
+    }
+    kept
 }
 
 /// The facts that the server keeps from a commit or a pull request: the
@@ -410,11 +459,16 @@ pub fn queue_event(home: &Path, input: &str, opts: &HookOptions) -> queue::Resul
     if let Some(team) = &opts.team {
         headers["x-geared-team"] = json!(team);
     }
-    if let Some(repo) = git(&cwd, &["remote", "get-url", "origin"]).and_then(|url| repo_name(&url))
-    {
+    let (repo, head) = std::thread::scope(|scope| {
+        let remote = std::thread::Builder::new()
+            .spawn_scoped(scope, || git(&cwd, &["remote", "get-url", "origin"]));
+        let head = git(&cwd, &["rev-parse", "HEAD"]);
+        (remote.ok().and_then(|r| r.join().ok().flatten()), head)
+    });
+    if let Some(repo) = repo.and_then(|url| repo_name(&url)) {
         headers["x-geared-repo"] = json!(repo);
     }
-    if let Some(head) = git(&cwd, &["rev-parse", "HEAD"]) {
+    if let Some(head) = head {
         headers["x-geared-head"] = json!(head);
     }
 
