@@ -1065,13 +1065,17 @@ pub enum Sent {
 }
 
 /// What to do with the answer of the server: the HTTP status, or the
-/// transport error when no answer came.
-pub fn outcome(answer: Result<u16, String>) -> Sent {
+/// error when no answer came. A request that cannot be built, such as one
+/// to the server `https`, fails the same way on every try, so it is rejected.
+pub fn outcome(answer: Result<u16, ureq::Error>) -> Sent {
     match answer {
         Ok(code) if code < 400 => Sent::Accepted,
         Ok(code) if code >= 500 || code == 429 => Sent::Retry(format!("HTTP {code}")),
         Ok(code) => Sent::Rejected(format!("HTTP {code}")),
-        Err(error) => Sent::Retry(error),
+        Err(error @ (ureq::Error::Http(_) | ureq::Error::BadUri(_))) => {
+            Sent::Rejected(error.to_string())
+        }
+        Err(error) => Sent::Retry(error.to_string()),
     }
 }
 
@@ -1131,7 +1135,7 @@ pub fn send(path: &Path, timeout: Duration) -> Sent {
     outcome(match req.send(&body) {
         Ok(response) => Ok(response.status().as_u16()),
         Err(ureq::Error::StatusCode(code)) => Ok(code),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     })
 }
 

@@ -499,8 +499,10 @@ fn decides_from_the_answer_of_the_server() {
     for code in [400, 401, 404, 422] {
         assert_eq!(outcome(Ok(code)), Sent::Rejected(format!("HTTP {code}")));
     }
-    let refused = "Connection refused".to_string();
-    assert_eq!(outcome(Err(refused.clone())), Sent::Retry(refused));
+    assert_eq!(
+        outcome(Err(ureq::Error::ConnectionFailed)),
+        Sent::Retry("connection failed".into())
+    );
 }
 
 #[test]
@@ -1124,6 +1126,21 @@ fn moves_a_rejected_event_to_the_failed_folder_and_goes_on_with_the_next() {
     assert_eq!((result.sent, result.rejected, result.left), (0, 1, 1));
     assert!(home.join("failed").join("0-1.json").exists());
     assert_eq!(status(&home).1, 1);
+}
+
+#[test]
+fn rejects_an_event_queued_for_a_server_that_is_not_a_url() {
+    let home = temp_home("bad-server");
+    queue_event(&home, &event("git commit -m a"), &opts("https")).unwrap();
+    let next = queue_event(&home, &event("git commit -m b"), &opts(&closed_port()))
+        .unwrap()
+        .unwrap();
+
+    let result = sync(&home, &fast()).unwrap();
+
+    assert_eq!((result.sent, result.rejected, result.left), (0, 1, 1));
+    assert!(next.exists());
+    assert!(status(&home).2.unwrap().contains("Connection refused"));
 }
 
 #[test]
