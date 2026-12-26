@@ -1,78 +1,222 @@
-//! geared install [--server URL] [--token TOKEN]
-//!     Saves the server and the token in ~/.geared/config.json and adds the
-//!     Geared hooks to Claude Code, and to Codex when ~/.codex exists.
-//!     Without --server, the server is https://ingest.geared.team.
-//! geared hook --agent claude_code|codex [--server URL] [--team NAME] [--token TOKEN]
-//!     Reads a hook event on stdin, keeps only the fields that Geared uses
-//!     and queues them. The server and the token come from the flags, else
-//!     from the config. Without both, the server is https://ingest.geared.team. Always exits 0, so the agent never sees an error.
-//! geared sync
-//!     Sends the queued events to the server, with retries.
-//! geared retry
-//!     Retries failed and delayed events now.
-//! geared status
-//!     Shows the queued and failed events and the last error.
-//! geared update
-//!     Replaces this binary with the client of the newest GitHub release of
-//!     geared-team/geared-cli, when that release is newer. It needs access
-//!     to github.com. A Homebrew binary does not change: Homebrew updates it.
-//! geared version
-//!     Shows the version.
+mod doctor;
 
-use geared::install::{read_config, DEFAULT_SERVER};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use geared::install::{self, read_config, DEFAULT_SERVER};
 use geared::update::{self, Updated, VERSION};
+use serde_json::{json, Value};
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-const USAGE: &str = "usage: geared install [--server URL] [--token TOKEN] | geared hook --agent AGENT [--server URL] [--team NAME] [--token TOKEN] | geared sync | geared retry | geared status | geared update | geared version";
-
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .filter(|v| !v.is_empty())
+#[derive(Parser)]
+#[command(version=VERSION, about="Collect coding agent telemetry with Geared.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
 }
 
-fn fail(message: &str) -> ! {
-    eprintln!("geared: {message}");
-    std::process::exit(1);
+#[derive(Subcommand)]
+enum Action {
+    /// Configure Claude Code and Codex on this machine.
+    Install {
+        #[arg(long, default_value=DEFAULT_SERVER, value_parser=install::server_url)]
+        server: String,
+        /// Configure only this agent.
+        #[arg(long, value_parser=["claude-code","claude_code","codex"])]
+        agent: Option<String>,
+        /// Read the ingestion token from standard input.
+        #[arg(long, conflicts_with = "token")]
+        token_stdin: bool,
+        /// Set the ingestion token. Prefer --token-stdin.
+        #[arg(long)]
+        token: Option<String>,
+        /// Validate settings and list the files without writing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show local device, hook and queue information.
+    Status(Output),
+    /// Check local settings and test the ingestion endpoint.
+    Doctor(Output),
+    /// Send pending events and respect retry delays.
+    Sync(Output),
+    /// Send pending events and retry delayed and rejected events now.
+    Retry {
+        /// Count eligible events without sending them.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Inspect settings or change the ingestion server.
+    #[command(subcommand)]
+    Config(Config),
+    /// Update the CLI to the latest release.
+    Update,
+    /// Read one hook event from standard input.
+    Hook(Hook),
+    /// Generate a shell completion script.
+    Completions { shell: clap_complete::Shell },
+    #[command(hide = true)]
+    Version,
 }
 
-fn current_exe() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot find this binary: {e}")))
+#[derive(Subcommand)]
+enum Config {
+    /// Show the server and whether a token is configured.
+    Show,
+    /// Print the ingestion server.
+    Get {
+        #[arg(value_parser=["server"])]
+        key: String,
+    },
+    /// Change the server. A new destination clears the saved token.
+    Set {
+        #[arg(value_parser=["server"])]
+        key: String,
+        #[arg(value_parser=install::server_url)]
+        server: String,
+    },
+    /// Print the configuration file path.
+    Path,
 }
 
-fn hook_target(args: &[String], config: &serde_json::Value) -> (String, Option<String>) {
-    let saved = |key: &str| config[key].as_str().map(String::from);
+#[derive(Args)]
+struct Output {
+    /// Write the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
 
-    let configured = saved("server").unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-    let server = arg(args, "--server").unwrap_or_else(|| configured.clone());
-    let token = arg(args, "--token").or_else(|| {
-        if configured.trim_end_matches('/') == server.trim_end_matches('/') {
-            saved("token")
-        } else {
-            None
-        }
+#[derive(Args)]
+struct Hook {
+    #[arg(long, value_parser=["claude-code","claude_code","codex","gemini_cli","cursor","opencode"])]
+    agent: String,
+    #[arg(long,value_parser=install::server_url)]
+    server: Option<String>,
+    #[arg(long,value_parser=clap::builder::NonEmptyStringValueParser::new())]
+    team: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+}
+
+fn token_value(s: String) -> String {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            "expected a nonempty token without spaces\n",
+        )
+        .exit();
+    }
+    s
+}
+
+fn stdin_token() -> String {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .unwrap_or_else(|_| fail("cannot read token"));
+    token_value(line.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+fn target(config: &Value) -> String {
+    install::server_url(config["server"].as_str().unwrap_or(DEFAULT_SERVER))
+        .unwrap_or_else(|_| fail("invalid server in config.json"))
+}
+
+fn hook_target(args: Hook, config: &Value) -> geared::HookOptions {
+    let configured = target(config);
+    let server = args.server.unwrap_or_else(|| configured.clone());
+    let token = args.token.map(token_value).or_else(|| {
+        config["token"]
+            .as_str()
+            .filter(|_| server == configured)
+            .map(String::from)
     });
+    geared::HookOptions {
+        agent: args.agent.replace('-', "_"),
+        server,
+        token,
+        team: args.team,
+        user_home: geared::user_home(),
+    }
+}
 
-    (server, token)
+fn status(home: &Path, output: Output) {
+    let config = read_config(home);
+    let server = target(&config);
+    let agents = doctor::agents(&geared::user_home());
+    let s = geared::status(home).unwrap_or_else(|e| fail(&e.to_string()));
+    if output.json {
+        println!(
+            "{}",
+            json!({"device":{"hostname":s.hostname,"id":s.device_id},"version":VERSION,"server":server,
+            "agents":agents.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
+            "queue":{"pending":s.queued,"delayed":s.delayed,"failed":s.failed},
+            "last_delivery_at_ms":s.last_delivery_at,"last_error":s.last_error})
+        );
+        return;
+    }
+    println!(
+        "Device: {}\nID: {}\nVersion: {VERSION}\nServer: {server}",
+        s.hostname.as_deref().unwrap_or("unknown"),
+        s.device_id
+    );
+    for (agent, ok) in agents {
+        println!("{agent}: {}", if ok { "configured" } else { "check hooks" });
+    }
+    println!(
+        "queued: {}\nfailed: {}\nwaiting for retry: {}",
+        s.queued, s.failed, s.delayed
+    );
+    if let Some(ms) = s.last_delivery_at {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        println!("Last delivery: {} seconds ago", (now - ms).max(0) / 1000);
+    } else {
+        println!("Last delivery: unknown");
+    }
+    if let Some(error) = s.last_error {
+        println!("last error: {error}");
+    }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let action = Cli::parse().command;
     let home = geared::home();
-    let config = read_config(&home);
-    match args.get(1).map(String::as_str) {
-        Some("hook") => {
-            let (server, token) = hook_target(&args, &config);
-            let opts = geared::HookOptions {
-                agent: arg(&args, "--agent").unwrap_or_default(),
-                server,
-                team: arg(&args, "--team"),
-                token,
-                user_home: geared::user_home(),
-            };
+    let user = geared::user_home();
+    match action {
+        Action::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "geared", &mut std::io::stdout())
+        }
+        Action::Config(command) => {
+            let path = home.join("config.json");
+            match command {
+                Config::Path => println!("{}", path.display()),
+                Config::Set { server, .. } => {
+                    install::set_server(&home, &user, &current_exe(), &server)
+                        .unwrap_or_else(|e| fail(&e));
+                    println!("Server: {server}");
+                }
+                Config::Get { .. } => println!("{}", target(&read_config(&home))),
+                Config::Show => {
+                    let config = read_config(&home);
+                    println!(
+                        "Server: {}\nToken: {}",
+                        target(&config),
+                        if config["token"].is_string() {
+                            "configured"
+                        } else {
+                            "not configured"
+                        }
+                    );
+                }
+            }
+        }
+        Action::Hook(args) => {
+            let opts = hook_target(args, &read_config(&home));
             let mut input = String::new();
             let _ = std::io::stdin()
                 .take(4 * 1024 * 1024)
@@ -83,33 +227,92 @@ fn main() {
                 Err(e) => eprintln!("geared: cannot queue event: {e}"),
             }
         }
-        Some("install") => {
-            let server = arg(&args, "--server").unwrap_or_else(|| DEFAULT_SERVER.to_string());
-            let token = arg(&args, "--token");
-            let user_home = geared::user_home();
-            match geared::install::install(
+        Action::Install {
+            server,
+            agent,
+            token,
+            token_stdin,
+            dry_run,
+        } => {
+            let token = if token_stdin {
+                Some(stdin_token())
+            } else {
+                token.map(token_value)
+            };
+            let agent = agent.map(|v| v.replace('-', "_"));
+            let files = install::install_selected(
                 &home,
-                &user_home,
+                &user,
                 &current_exe(),
                 &server,
                 token.as_deref(),
-            ) {
-                Ok(files) => {
-                    println!(
-                        "Saved the server in {}.",
-                        home.join("config.json").display()
-                    );
-                    for file in &files {
-                        println!("Configured Geared in {}.", file.display());
-                    }
-                    if files.iter().any(|f| f.ends_with(".codex/hooks.json")) {
-                        println!("Codex runs a new hook only after you trust it. Open /hooks in Codex once.");
-                    }
-                }
-                Err(e) => fail(&e),
+                agent.as_deref(),
+                dry_run,
+            )
+            .unwrap_or_else(|e| fail(&e));
+            println!("Server: {server}");
+            let verb = if dry_run {
+                "Would configure"
+            } else {
+                "Configured"
+            };
+            println!("{verb} {}", home.join("config.json").display());
+            for file in &files {
+                println!("{verb} {}", file.display());
+            }
+            if !dry_run && files.iter().any(|f| f.ends_with(".codex/hooks.json")) {
+                println!("Open /hooks in Codex to trust new hooks.");
             }
         }
-        Some("update") => {
+        Action::Status(output) => status(&home, output),
+        Action::Doctor(output) => {
+            let checks = doctor::check(&home, &user);
+            let ok = checks.iter().all(|(_, ok)| *ok);
+            if output.json {
+                let rows: Vec<_> = checks
+                    .iter()
+                    .map(|(name, passed)| json!({"check":name,"ok":passed}))
+                    .collect();
+                println!("{}", json!({"ok":ok,"checks":rows}));
+            } else {
+                for (name, passed) in checks {
+                    println!("{}  {name}", if passed { "PASS" } else { "FAIL" });
+                }
+            }
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        Action::Retry {
+            dry_run: true,
+            output,
+        } => {
+            let count = geared::retry_count(&home).unwrap_or_else(|e| fail(&e.to_string()));
+            if output.json {
+                println!("{}", json!({"dry_run":true,"eligible":count}));
+            } else {
+                println!("Would attempt to send {count} events.");
+            }
+        }
+        Action::Sync(ref output) | Action::Retry { ref output, .. } => {
+            let run = if matches!(action, Action::Sync(_)) {
+                geared::sync
+            } else {
+                geared::retry
+            };
+            let r = run(&home, &geared::SyncOptions::default())
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            if output.json {
+                println!(
+                    "{}",
+                    json!({"sent":r.sent,"rejected":r.rejected,"left":r.left})
+                );
+            } else {
+                println!("sent {}, rejected {}, left {}", r.sent, r.rejected, r.left);
+            }
+        }
+        Action::Version => println!("{VERSION}"),
+        Action::Update => {
             if geared::install::homebrew_prefix(&current_exe()).is_some() {
                 println!("This client came from Homebrew. Run: brew upgrade geared-cli");
                 return;
@@ -125,35 +328,15 @@ fn main() {
                 Err(e) => fail(&e),
             }
         }
-        Some("version") => println!("{VERSION}"),
-        Some(command @ ("sync" | "retry")) => {
-            let run = if command == "retry" {
-                geared::retry
-            } else {
-                geared::sync
-            };
-            match run(&home, &geared::SyncOptions::default()) {
-                Ok(r) => println!("sent {}, rejected {}, left {}", r.sent, r.rejected, r.left),
-                Err(e) => fail(&e.to_string()),
-            }
-        }
-        Some("status") => {
-            let geared::Status {
-                queued,
-                failed,
-                delayed,
-                last_error,
-            } = geared::status(&home).unwrap_or_else(|e| fail(&e.to_string()));
-            println!("queued: {queued}\nfailed: {failed}\nwaiting for retry: {delayed}");
-            if let Some(last) = last_error {
-                println!("last error: {last}");
-            }
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2);
-        }
     }
+}
+fn fail(message: &str) -> ! {
+    eprintln!("geared: {message}");
+    std::process::exit(1);
+}
+
+fn current_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot find this binary: {e}")))
 }
 
 /// Starts `geared sync` in its own process group, with no shared input or
@@ -191,11 +374,27 @@ mod tests {
 
     #[test]
     fn a_server_override_does_not_forward_the_saved_token() {
-        let config = serde_json::json!({"server":"https://example.com","token":"gt_secret"});
-        let mut args = vec!["--server".into(), "https://other.invalid".into()];
-        assert_eq!(hook_target(&args, &config).1, None);
-        args.extend(["--token".into(), "gt_other".into()]);
-        assert_eq!(hook_target(&args, &config).1.as_deref(), Some("gt_other"));
-        assert_eq!(hook_target(&[], &config).1.as_deref(), Some("gt_secret"));
+        let config = json!({"server":"https://example.com","token":"gt_secret"});
+        let options = |extra: &[&str]| {
+            let Action::Hook(args) = Cli::try_parse_from(
+                ["geared", "hook", "--agent", "claude_code"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap()
+            .command
+            else {
+                unreachable!()
+            };
+            hook_target(args, &config)
+        };
+        assert_eq!(options(&["--server=https://other.invalid"]).token, None);
+        assert_eq!(
+            options(&["--server", "https://other.invalid", "--token", "gt_other"])
+                .token
+                .as_deref(),
+            Some("gt_other")
+        );
+        assert_eq!(options(&[]).token.as_deref(), Some("gt_secret"));
     }
 }

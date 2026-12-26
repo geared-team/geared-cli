@@ -8,7 +8,7 @@ With Homebrew, on macOS or Linux:
 
 ```sh
 brew install geared-team/tap/geared-cli
-geared install --token <token>
+geared install --token-stdin < /path/to/token
 ```
 
 For a self-hosted server, add `--server <your Geared URL>`.
@@ -21,7 +21,7 @@ curl -fsSL <your Geared URL>/install.sh | sh -s -- <token>
 
 The script puts the client in `~/.local/bin/geared`, checks its SHA-256 and runs `geared install`.
 
-Restart Claude Code after the install. The token is an ingest token from the Setup page of your Geared server.
+Use an ingest token from the Setup page. Keep the token file private. Restart the configured agents after installation.
 
 ## Update
 
@@ -37,6 +37,19 @@ The client reads each event on the machine and sends only the fields that Geared
 - It sends no file content and no assistant text.
 - For an `exec` call in `PostToolUse`, Codex runs the JavaScript of the model, and the hook shows only the tool name `exec`. The client sends `mcp_tools`: the MCP tools that the code calls (`tools.mcp__<id>`, `tools["mcp__<id>"]` or `tools['mcp__<id>']`) and the number of references to each, at most 50 names. A reference in a comment or a string counts too. It sends no code. Without a reference, the event has no `mcp_tools`.
 - At the end of a Claude Code or Codex turn (`Stop`) and session (`SessionEnd`), it reads the session transcript on the machine. It sends only names, counts and byte sizes from it, never descriptions, schemas, prompts or other transcript text.
+
+The client adds installation details to new hook events. The client leaves previously queued events unchanged.
+
+- `x-geared-device-id` identifies the installation. The client generates a random 128-bit ID and stores it in `events.db` under `GEARED_HOME` (default `~/.geared`). The ID has 32 lowercase hexadecimal digits. The client uses no hardware identifiers.
+- `x-geared-hostname` contains the current OS hostname. The client removes control characters and limits the name to 255 UTF-8 bytes. It omits this header if the OS lookup fails or the resulting name is blank.
+- `x-geared-client-version` contains the version and build ID of the CLI that queued the event, such as `0.5.0+5d7475058653`.
+
+The client remembers the latest delivery error for each server and credential in `events.db`. It sends two headers together when it knows an error for that destination.
+
+- `x-geared-last-error` contains `HTTP 400` through `HTTP 599`, `network`, `timeout`, `rejected`, or `other`. The client sends no error text.
+- `x-geared-error-time` contains the time of the failed attempt in Unix milliseconds as a decimal string.
+
+Retries include the latest error for events from this installation. A successful delivery preserves the last error and its timestamp until another failure replaces them.
 
 ### Context sizes
 
@@ -61,7 +74,7 @@ The client adds `geared_context` to `Stop` and `SessionEnd` events of Claude Cod
 ## Commands
 
 ```sh
-geared install --server https://geared.example.com --token gt_...
+geared install --server https://geared.example.com --token-stdin < /path/to/token
 geared hook --agent claude_code < event.json
 geared sync
 geared retry
@@ -76,6 +89,22 @@ geared version
 - `geared hook` reads the server and the token from the config. The `--server` and `--token` flags of older installs still work and win over the config. `--team` sets the team only on a server without tokens.
 - `geared update` reads `latest.json` of the newest GitHub release (`https://github.com/geared-team/geared-cli/releases/latest/download/latest.json`). When that release is newer than its own, it downloads `geared-<target>` for this OS and CPU from the same release, checks the SHA-256 and renames the file over the binary. When the release is the same, it does nothing. When the release is older, it stops with an error. The binary does not change when a step fails. A Homebrew binary does not change: the command tells you to run `brew upgrade geared-cli`.
 - `geared version` prints the Cargo version and the git commit of the build, for example `0.5.0+1a2b3c4d5e6f`.
+
+### Diagnostics and automation
+
+Run `geared help` for the command list. Run `geared help install` for installation options.
+
+- Run `geared install --agent codex --dry-run` to preview the files. Use `--agent claude-code` for Claude Code. Existing hooks can still use `claude_code`.
+- Use `--token-stdin` to read one line from a pipe or file. The older `--token` option can expose credentials in shell history.
+- Run `geared status` to show local hooks, the device ID, the hostname, queue counts and the last delivery. This command does not contact the server.
+- Run `geared doctor` to check settings, hooks, OpenTelemetry and queue access. It sends an empty batch to check server access. This check does not confirm delivery of an event.
+- Run `geared retry --dry-run` to count pending, delayed and rejected events that the client can send. The preview does not import files or send events.
+- Add `--json` to `status`, `doctor`, `sync` or `retry` for scripts. The field `last_delivery_at_ms` uses Unix milliseconds. A null value means the time is unknown.
+- Run `geared config show` to check the server and token presence. Use `geared config get server` or `geared config path` for scripts.
+- Run `geared config set server https://geared.example.com` to change the server. A server change clears the saved token. All configured agents share the destination and credentials. Install the new token before restarting the agents.
+- Run `geared completions zsh` to print a completion script. Use `bash` or `fish` for those shells.
+
+The CLI returns 2 for invalid arguments. A failed diagnostic returns 1. Check the `rejected` and `left` counts after a sync or retry.
 
 ### Default hooks
 

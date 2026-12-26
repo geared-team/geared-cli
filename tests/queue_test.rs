@@ -525,6 +525,14 @@ fn queues_events_in_order_with_the_headers_of_the_request() {
     let header = |name: &str| stored["headers"][name].as_str();
     assert_eq!(header("x-geared-agent"), Some("claude_code"));
     assert_eq!(header("x-geared-team"), Some("platform"));
+    assert_eq!(
+        header("x-geared-client-version"),
+        Some(geared::update::VERSION)
+    );
+    assert_eq!(header("x-geared-last-error"), None);
+    assert_eq!(header("x-geared-error-time"), None);
+    let hostname = hostname::get().unwrap();
+    assert_eq!(header("x-geared-hostname"), hostname.to_str());
     let body = stored["body"].to_string();
     // Unix milliseconds: 13 digits until the year 2286.
     let time = header("x-geared-time").unwrap().parse::<u64>().unwrap();
@@ -1079,7 +1087,8 @@ fn repo_names_keep_only_the_host_owner_and_name() {
 #[test]
 fn leaves_events_in_the_queue_when_the_server_is_down() {
     let home = temp_home("down");
-    let path = queue_event(&home, &event("git commit -m x"), &opts(&closed_port()))
+    let url = closed_port();
+    let path = queue_event(&home, &event("git commit -m x"), &opts(&url))
         .unwrap()
         .unwrap();
 
@@ -1088,6 +1097,19 @@ fn leaves_events_in_the_queue_when_the_server_is_down() {
     assert_eq!((result.sent, result.rejected, result.left), (0, 0, 1));
     assert!(entry(&home, &path)["body"].is_object());
     assert!(status(&home).unwrap().delayed == 1);
+    let enqueue = |options| {
+        let id = queue_event(&home, &event("git log"), &options)
+            .unwrap()
+            .unwrap();
+        entry(&home, &id)["headers"].clone()
+    };
+    assert_eq!(enqueue(opts(&url))["x-geared-last-error"], "network");
+    let mut other = opts(&url);
+    other.token = Some("gt_other".into());
+    for headers in [enqueue(other), enqueue(opts("http://example.invalid"))] {
+        assert!(headers.get("x-geared-last-error").is_none());
+        assert!(headers.get("x-geared-error-time").is_none());
+    }
 }
 
 #[test]
@@ -1166,7 +1188,12 @@ fn a_real_server_accepts_a_queued_event() {
     let result = sync(&home, &fast()).unwrap();
 
     assert_eq!((result.sent, result.rejected, result.left), (1, 0, 0));
-    assert_eq!(status(&home).unwrap(), geared::Status::default());
+    let state = status(&home).unwrap();
+    assert_eq!(
+        (state.queued, state.failed, state.delayed, state.last_error),
+        (0, 0, 0, None)
+    );
+    assert!(state.last_delivery_at.is_some());
 }
 
 #[test]
@@ -1179,7 +1206,11 @@ fn import_is_idempotent_and_preserves_failed_events_and_unfinished_writes() {
     fs::write(home.join("queue/2.json"), "[]").unwrap();
     fs::write(home.join("queue/3.tmp"), "unfinished").unwrap();
     fs::write(home.join("failed/4.json"), &legacy).unwrap();
+    assert_eq!(geared::retry_count(&home).unwrap(), 2);
+    assert!(!home.join("events.db").exists());
+    assert!(home.join("failed/4.json").exists());
     for _ in 0..2 {
+        assert_eq!(geared::retry_count(&home).unwrap(), 2);
         let s = status(&home).unwrap();
         assert_eq!((s.queued, s.failed), (1, 2));
         assert!(!home.join("queue/1.json").exists());
@@ -1220,9 +1251,114 @@ fn a_new_account_cannot_claim_an_old_accounts_events() {
     assert_eq!((r.rejected, r.left), (0, 1));
 }
 
+fn read_batch(stream: &mut std::io::BufReader<std::net::TcpStream>) -> Value {
+    use std::io::{BufRead, Read};
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(stream.read_line(&mut headers).unwrap(), 0);
+    }
+    let lower = headers.to_lowercase();
+    assert!(lower.starts_with("post /v1/hooks/batch "));
+    assert!(lower.contains("authorization: bearer gt_abc\r\n"));
+    let size = lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut buf = vec![0; size];
+    stream.read_exact(&mut buf).unwrap();
+    let data: Value = serde_json::from_slice(&buf).unwrap();
+    assert!(!data.to_string().contains("gt_abc"));
+    data
+}
+
+#[test]
+fn retry_reports_the_error_only_on_this_installations_events() {
+    use std::io::{BufReader, Write};
+    let home = temp_home("recovery");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let enqueue = || {
+        queue_event(&home, &event("git log"), &opts(&url))
+            .unwrap()
+            .unwrap()
+    };
+    let id = enqueue();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for pass in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(socket);
+            let data = read_batch(&mut stream);
+            let ids: Vec<_> = data["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| &e["id"])
+                .collect();
+            let (status, body) = if pass == 0 {
+                ("401 Unauthorized", "private response".into())
+            } else {
+                ("200 OK", json!({"accepted":ids, "rejected":[]}).to_string())
+            };
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            requests.push(data);
+        }
+        requests
+    });
+    assert_eq!(sync(&home, &fast()).unwrap().rejected, 1);
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    let time: i64 = db
+        .query_row("SELECT updated FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert!(time > 1_700_000_000_000);
+    let before = status(&home).unwrap();
+    assert_eq!(before.last_delivery_at, None);
+    assert_eq!(before.last_error.as_deref(), Some("HTTP 401"));
+    let second = enqueue();
+    fs::create_dir_all(home.join("queue")).unwrap();
+    let legacy = json!({"server":url,"headers":{"authorization":"Bearer gt_abc","x-geared-last-error":"secret"},"body":{}});
+    fs::write(home.join("queue/old.json"), legacy.to_string()).unwrap();
+    assert_eq!(geared::retry(&home, &fast()).unwrap().sent, 3);
+    let requests = server.join().unwrap();
+    let first = &requests[0]["events"][0];
+    let delivered = status(&home).unwrap();
+    assert_eq!(delivered.last_error.as_deref(), Some("HTTP 401"));
+    assert_eq!(delivered.device_id, first["headers"]["x-geared-device-id"]);
+    assert_eq!(
+        json!(delivered.hostname),
+        first["headers"]["x-geared-hostname"]
+    );
+    assert!(delivered.last_delivery_at.unwrap() >= time);
+    assert_eq!(first["id"], id);
+    assert!(first["headers"].get("x-geared-last-error").is_none());
+    let retried = requests[1]["events"].as_array().unwrap();
+    let find = |id: &str| retried.iter().find(|e| e["id"] == id).unwrap();
+    assert_eq!(find("queue-old.json")["headers"], json!({}));
+    let after = entry(&home, &enqueue());
+    for event in [find(&id), find(&second), &after] {
+        let headers = &event["headers"];
+        assert_eq!(headers["x-geared-last-error"], "HTTP 401");
+        assert_eq!(headers["x-geared-error-time"], time.to_string());
+        assert_eq!(
+            headers["x-geared-device-id"],
+            first["headers"]["x-geared-device-id"]
+        );
+    }
+}
+
 #[test]
 fn a_batch_retries_only_unacknowledged_ids_and_keeps_rejections() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufReader, Write};
     let home = temp_home("partial");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1241,23 +1377,7 @@ fn a_batch_retries_only_unacknowledged_ids_and_keeps_rejections() {
             .unwrap();
         let mut stream = BufReader::new(stream);
         for pass in 0..2 {
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert_ne!(stream.read_line(&mut headers).unwrap(), 0);
-            }
-            let lower = headers.to_lowercase();
-            assert!(lower.starts_with("post /v1/hooks/batch "));
-            assert!(lower.contains("authorization: bearer gt_abc\r\n"));
-            let size = lower
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: "))
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            let mut buf = vec![0; size];
-            stream.read_exact(&mut buf).unwrap();
-            let data: Value = serde_json::from_slice(&buf).unwrap();
-            assert!(!data.to_string().contains("gt_abc"));
+            let data = read_batch(&mut stream);
             let received: Vec<_> = data["events"]
                 .as_array()
                 .unwrap()
@@ -1296,6 +1416,45 @@ fn a_batch_retries_only_unacknowledged_ids_and_keeps_rejections() {
 }
 
 #[test]
+fn upgrade_preserves_old_payloads_and_assigns_one_id_per_home() {
+    let home = temp_home("upgrade");
+    status(&home).unwrap();
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    db.execute_batch(
+        r#"DROP TABLE delivery_errors;
+           DROP TABLE metadata;
+           PRAGMA user_version=1;
+           INSERT INTO destinations VALUES(1,'http://localhost:4000','Bearer gt_abc');
+           INSERT INTO events(id,destination,payload,attempts,error,updated) VALUES
+             ('old',1,'{"headers":{},"body":{}}',1,'HTTP 503',1700000000001),
+             ('older',1,'{"headers":{},"body":{}}',2,'HTTP 401',1700000000000);"#,
+    )
+    .unwrap();
+    drop(db);
+
+    let enqueue = |dir: &std::path::Path, server| {
+        let id = queue_event(dir, &event("git log"), &opts(server))
+            .unwrap()
+            .unwrap();
+        entry(dir, &id)["headers"].clone()
+    };
+    let headers = enqueue(&home, "http://localhost:4000");
+    assert_eq!(headers["x-geared-last-error"], "HTTP 503");
+    assert_eq!(headers["x-geared-error-time"], "1700000000001");
+    assert_eq!(entry(&home, "old"), json!({"headers": {}, "body": {}}));
+    let device = &headers["x-geared-device-id"];
+    assert_eq!(
+        device,
+        &enqueue(&home, "http://localhost:5000")["x-geared-device-id"]
+    );
+    let other = temp_home("other-device");
+    assert_ne!(
+        device,
+        &enqueue(&other, "http://localhost:4000")["x-geared-device-id"]
+    );
+}
+
+#[test]
 fn concurrent_hooks_initialize_one_database_and_keep_every_event() {
     let home = temp_home("burst");
     let jobs: Vec<_> = (0..16)
@@ -1309,8 +1468,15 @@ fn concurrent_hooks_initialize_one_database_and_keep_every_event() {
             })
         })
         .collect();
-    for job in jobs {
-        job.join().unwrap();
+    let ids: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+    let first = entry(&home, &ids[0]);
+    let device = first["headers"]["x-geared-device-id"].as_str().unwrap();
+    assert_eq!(device.len(), 32);
+    assert!(device
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    for id in &ids[1..] {
+        assert_eq!(entry(&home, id)["headers"]["x-geared-device-id"], device);
     }
     assert_eq!(status(&home).unwrap().queued, 16);
     #[cfg(unix)]
@@ -1377,4 +1543,39 @@ fn stop_failure_keeps_the_category_without_error_or_response_text() {
         keep(&event.to_string()).unwrap(),
         json!({"hook_event_name":"StopFailure", "prompt_id":"p"})
     );
+}
+
+#[test]
+fn retry_help_does_not_open_the_queue() {
+    let home = temp_home("retry-help");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_geared"))
+        .env("GEARED_HOME", &home)
+        .args(["retry", "--help"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout).unwrap().contains("Usage:"));
+    assert!(fs::read_dir(&home).unwrap().next().is_none());
+    fs::remove_dir(home).unwrap();
+}
+
+#[test]
+fn retry_preview_leaves_the_queue_unchanged() {
+    let home = temp_home("preview?#%");
+    assert_eq!(geared::retry_count(&home).unwrap(), 0);
+    assert!(fs::read_dir(&home).unwrap().next().is_none());
+    status(&home).unwrap();
+    let path = home.join("events.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("INSERT INTO destinations VALUES(1,'http://localhost','');
+        INSERT INTO events(destination,payload,due,error) VALUES
+        (1,'{}',0,NULL),(1,'{}',9999999999999,NULL),(1,'{}',NULL,'Bearer private'),(1,x'00',NULL,NULL);").unwrap();
+    assert_eq!(geared::retry_count(&home).unwrap(), 3);
+    assert_eq!(status(&home).unwrap().last_error.as_deref(), Some("other"));
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(geared::retry_count(&home).unwrap(), 3);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!home.join("events.db-wal").exists());
+    assert!(!home.join("events.db-shm").exists());
 }

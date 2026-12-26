@@ -1,7 +1,7 @@
 //! The hook commits one event before it starts a short-lived sync worker.
 //! No write transaction spans a network call.
 use crate::{install, HookOptions, SyncOptions, SyncResult};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::path::Path;
@@ -29,9 +29,13 @@ fn open(home: &Path) -> Result<Connection> {
     options.append(true).create(true).open(&path)?;
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? == 0 {
+    let version = || db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+    if version()? < 3 {
         let guard = options.open(home.join("init.lock"))?;
         guard.lock()?;
+        if version()? >= 3 {
+            return Ok(db);
+        }
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
             BEGIN IMMEDIATE;
@@ -47,9 +51,33 @@ fn open(home: &Path) -> Result<Connection> {
             );
             CREATE INDEX IF NOT EXISTS ready ON events(due,attempts);
             CREATE INDEX IF NOT EXISTS delivery ON events(destination,due,attempts);
-            PRAGMA user_version=1;
-            COMMIT;",
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
+            INSERT INTO metadata(key,value) VALUES('device_id',lower(hex(randomblob(16))))
+                ON CONFLICT(key) DO NOTHING;
+            CREATE TABLE IF NOT EXISTS delivery_errors (
+                destination BLOB PRIMARY KEY, code TEXT NOT NULL, time INTEGER NOT NULL
+            );",
         )?;
+        let mut query = db.prepare(
+            "SELECT d.server,d.auth,e.error,e.updated FROM destinations d
+             JOIN events e ON e.rowid=(
+                SELECT rowid FROM events WHERE destination=d.id AND attempts>0 AND error IS NOT NULL
+                ORDER BY updated DESC,rowid DESC LIMIT 1
+             )",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            save_error(
+                &db,
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+                row.get(3)?,
+            )?;
+        }
+        db.execute_batch("PRAGMA user_version=3; COMMIT;")?;
     }
     Ok(db)
 }
@@ -81,12 +109,92 @@ fn destination(db: &Connection, server: &str, auth: &str) -> rusqlite::Result<i6
     )
 }
 
+fn clean_hostname(mut name: String) -> Option<String> {
+    name.retain(|c| !c.is_control());
+    name.truncate(name.floor_char_boundary(255));
+    (!name.trim().is_empty()).then_some(name)
+}
+
+fn device_id(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT value FROM metadata WHERE key='device_id'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+// Destination row IDs can be reused after the queue drains.
+fn destination_key(server: &str, auth: &str) -> aws_lc_rs::digest::Digest {
+    let key = json!([server.trim_end_matches('/'), auth]).to_string();
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes())
+}
+
+fn error_code(reason: &str) -> &str {
+    match reason {
+        "network" | "timeout" | "rejected" => reason,
+        "event rejected" => "rejected",
+        _ if reason.strip_prefix("HTTP ").is_some_and(|code| {
+            matches!(code.as_bytes(), [b'4' | b'5', b'0'..=b'9', b'0'..=b'9'])
+        }) =>
+        {
+            reason
+        }
+        _ => "other",
+    }
+}
+
+fn save_error(
+    db: &Connection,
+    server: &str,
+    auth: &str,
+    reason: &str,
+    time: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO delivery_errors(destination,code,time) VALUES(?1,?2,?3)
+         ON CONFLICT(destination) DO UPDATE SET code=excluded.code,time=excluded.time",
+        params![
+            destination_key(server, auth).as_ref(),
+            error_code(reason),
+            time
+        ],
+    )?;
+    Ok(())
+}
+
+fn last_error(
+    db: &Connection,
+    server: &str,
+    auth: &str,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    db.query_row(
+        "SELECT code,time FROM delivery_errors WHERE destination=?1",
+        [destination_key(server, auth).as_ref()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn add_error(headers: &mut Value, error: &(String, i64)) {
+    headers["x-geared-last-error"] = json!(error_code(&error.0));
+    headers["x-geared-error-time"] = json!(error.1.to_string());
+}
+
+fn hostname() -> Option<String> {
+    hostname::get()
+        .ok()
+        .and_then(|name| clean_hostname(name.to_string_lossy().into_owned()))
+}
+
 pub(super) fn enqueue(
     home: &Path,
     opts: &HookOptions,
-    headers: Value,
+    mut headers: Value,
     body: Value,
 ) -> Result<String> {
+    if let Some(name) = hostname() {
+        headers["x-geared-hostname"] = Value::String(name);
+    }
     let mut db = open(home)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let auth = opts
@@ -94,11 +202,13 @@ pub(super) fn enqueue(
         .as_ref()
         .map(|token| format!("Bearer {token}"))
         .unwrap_or_default();
-    let target = destination(
-        &tx,
-        &opts.server,
-        &binding(&opts.server, &auth, &install::read_config(home)),
-    )?;
+    let auth = binding(&opts.server, &auth, &install::read_config(home));
+    let target = destination(&tx, &opts.server, &auth)?;
+    headers["x-geared-device-id"] = Value::String(device_id(&tx)?);
+    headers["x-geared-client-version"] = json!(crate::update::VERSION);
+    if let Some(error) = last_error(&tx, &opts.server, &auth)? {
+        add_error(&mut headers, &error);
+    }
     let payload = json!({"headers":headers,"body":body}).to_string();
     let id = tx.query_row(
         "INSERT INTO events(destination,payload) VALUES(?1,?2) RETURNING id",
@@ -107,6 +217,23 @@ pub(super) fn enqueue(
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+fn legacy_id(folder: &str, path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid queue filename")?;
+    Ok(format!("{folder}-{name}"))
+}
+
+fn valid_legacy_event(value: &Value) -> bool {
+    value["headers"].is_object()
+        && value["body"].is_object()
+        && value["server"].as_str().is_some_and(|s| !s.is_empty())
+        && value["headers"]
+            .get("authorization")
+            .is_none_or(|a| a.as_str().is_some_and(|s| s.starts_with("Bearer ")))
 }
 
 // A crash after commit can leave the file behind. Its name remains the
@@ -146,14 +273,9 @@ fn migrate(db: &mut Connection, home: &Path) -> Result<usize> {
                 .collect::<std::io::Result<Vec<_>>>()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (path, bytes) in chunk.iter().zip(entries) {
-                let id = format!(
-                    "{folder}-{}",
-                    path.file_name()
-                        .unwrap()
-                        .to_str()
-                        .ok_or("invalid queue filename")?
-                );
+                let id = legacy_id(folder, path)?;
                 let mut value = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+                let valid = valid_legacy_event(&value);
                 let server = value["server"].as_str().unwrap_or_default().to_owned();
                 let mut headers = value
                     .get_mut("headers")
@@ -162,21 +284,8 @@ fn migrate(db: &mut Connection, home: &Path) -> Result<usize> {
                 let auth = headers
                     .as_object_mut()
                     .and_then(|h| h.remove("authorization"));
-                let target = destination(
-                    &tx,
-                    &server,
-                    &binding(
-                        &server,
-                        auth.as_ref().and_then(Value::as_str).unwrap_or(""),
-                        &config,
-                    ),
-                )?;
-                let valid = headers.is_object()
-                    && value["body"].is_object()
-                    && !server.is_empty()
-                    && auth
-                        .as_ref()
-                        .is_none_or(|a| a.as_str().is_some_and(|s| s.starts_with("Bearer ")));
+                let auth = auth.as_ref().and_then(Value::as_str).unwrap_or_default();
+                let target = destination(&tx, &server, &binding(&server, auth, &config))?;
                 let payload = if valid {
                     rusqlite::types::Value::Text(
                         json!({"headers":headers,"body":value["body"]}).to_string(),
@@ -221,12 +330,20 @@ pub struct Status {
     pub queued: usize,
     pub failed: usize,
     pub delayed: usize,
+    pub device_id: String,
+    pub hostname: Option<String>,
+    pub last_delivery_at: Option<i64>,
     pub last_error: Option<String>,
 }
 
 fn counts(db: &Connection) -> Result<Status> {
-    Ok(db.query_row("SELECT count(due),count(*)-count(due),count(*) FILTER(WHERE due>?1),
-        (SELECT id||' ('||attempts||' attempts): '||error FROM events WHERE error IS NOT NULL ORDER BY updated DESC LIMIT 1)
+    Ok(db.query_row(
+        "SELECT count(due),count(*)-count(due),count(*) FILTER(WHERE due>?1),
+        (SELECT code FROM (
+            SELECT error AS code, updated AS time FROM events WHERE error IS NOT NULL
+            UNION ALL SELECT code, time FROM delivery_errors
+        ) ORDER BY time DESC LIMIT 1),
+        (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='last_delivery_at')
         FROM events",
         [now()],
         |r| {
@@ -234,7 +351,12 @@ fn counts(db: &Connection) -> Result<Status> {
                 queued: r.get::<_, i64>(0)? as usize,
                 failed: r.get::<_, i64>(1)? as usize,
                 delayed: r.get::<_, i64>(2)? as usize,
-                last_error: r.get(3)?,
+                last_error: r
+                    .get::<_, Option<String>>(3)?
+                    .map(|s| error_code(&s).to_owned()),
+                last_delivery_at: r.get(4)?,
+                device_id: device_id(db)?,
+                hostname: hostname(),
             })
         },
     )?)
@@ -297,6 +419,8 @@ fn next_batch(db: &Connection) -> Result<Option<Batch>> {
     else {
         return Ok(None);
     };
+    let device = device_id(db)?;
+    let error = last_error(db, &batch.server, &batch.auth)?;
     let mut query = db.prepare(
         "SELECT id,payload FROM events WHERE destination=?1 AND due<=?2
          ORDER BY due,attempts,rowid LIMIT ?3",
@@ -311,6 +435,17 @@ fn next_batch(db: &Connection) -> Result<Option<Batch>> {
         }
         let mut event: Value = serde_json::from_str(&payload)?;
         event["id"] = Value::String(row.get(0)?);
+        if let Some(headers) = event["headers"].as_object_mut() {
+            headers.retain(|key, _| {
+                !key.eq_ignore_ascii_case("x-geared-last-error")
+                    && !key.eq_ignore_ascii_case("x-geared-error-time")
+            });
+        }
+        if let Some(error) = &error {
+            if event["headers"]["x-geared-device-id"] == device {
+                add_error(&mut event["headers"], error);
+            }
+        }
         batch.events.push(event);
     }
     Ok(Some(batch))
@@ -326,26 +461,32 @@ enum Outcome {
 fn http_error(error: ureq::Error) -> Outcome {
     use ureq::Error::*;
     match error {
-        StatusCode(code) if code >= 500 || matches!(code, 408 | 429) => {
+        StatusCode(code) if code >= 500 || matches!(code, 404 | 405 | 408 | 429) => {
             Outcome::Retry(format!("HTTP {code}"))
         }
         StatusCode(code) => Outcome::Failed(format!("HTTP {code}")),
         Http(_) | BadUri(_) => Outcome::Failed("invalid request".into()),
+        Timeout(_) => Outcome::Retry("timeout".into()),
+        Io(e) if e.kind() == std::io::ErrorKind::TimedOut => Outcome::Retry("timeout".into()),
+        Io(_) | ConnectionFailed | HostNotFound | Tls(_) | Rustls(_) => {
+            Outcome::Retry("network".into())
+        }
         _ => Outcome::Retry(error.to_string()),
     }
 }
 
-fn response(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
+fn response(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> std::result::Result<Value, ureq::Error> {
     if !response.status().is_success() {
-        return None;
+        return Ok(Value::Null);
     }
     let bytes = response
         .body_mut()
         .with_config()
         .limit(65536)
-        .read_to_vec()
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
+        .read_to_vec()?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
 fn acknowledgements(events: &[Value], reply: Value) -> Vec<Outcome> {
@@ -388,11 +529,8 @@ impl Batch {
             req = req.header("authorization", &self.auth);
         }
         let body = json!({"events":self.events}).to_string();
-        match req.send(&body) {
-            Ok(r) => acknowledgements(&self.events, response(r).unwrap_or_default()),
-            Err(ureq::Error::StatusCode(404 | 405)) => {
-                all(Outcome::Retry("server needs /v1/hooks/batch".into()))
-            }
+        match req.send(&body).and_then(response) {
+            Ok(reply) => acknowledgements(&self.events, reply),
             Err(e) => all(http_error(e)),
         }
     }
@@ -408,7 +546,14 @@ fn record(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
     let unavailable = outcomes.iter().all(|o| matches!(o, Outcome::Retry(_)));
+    if outcomes.iter().any(|o| matches!(o, Outcome::Accepted)) {
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata(key,value) VALUES('last_delivery_at',?1)",
+            [time],
+        )?;
+    }
     let mut earliest = i64::MAX;
+    let mut latest = None;
     for (event, outcome) in batch.events.iter().zip(outcomes) {
         let id = event["id"].as_str().unwrap();
         let (due, reason) = match outcome {
@@ -439,6 +584,10 @@ fn record(
             "UPDATE events SET attempts=attempts+1,due=?1,error=?2,updated=?3 WHERE id=?4",
             params![due, reason, time, id],
         )?;
+        latest = Some(reason);
+    }
+    if let Some(reason) = latest {
+        save_error(&tx, &batch.server, &batch.auth, &reason, time)?;
     }
     // A server outage should cost one failed request per backoff interval.
     // New events and other destinations remain eligible.
@@ -455,6 +604,67 @@ fn record(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Count events that manual retry can send without importing files or opening a writer.
+pub fn retry_count(home: &Path) -> Result<usize> {
+    let path = home.join("events.db");
+    let mut count = 0;
+    let db = if path.try_exists()? {
+        // SQLite can create sidecar files even for a read-only connection.
+        // Read a live WAL with a read-only index, or use the checkpointed database alone.
+        let mode = if home.join("events.db-wal").try_exists()? {
+            "readonly_shm=1"
+        } else {
+            "immutable=1"
+        };
+        let path = path.canonicalize()?;
+        let name = path
+            .to_str()
+            .ok_or("invalid database path")?
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let db = Connection::open_with_flags(
+            format!("file:{name}?{mode}"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.execute_batch("BEGIN")?;
+        count = db.query_row(
+            "SELECT count(*) FROM events WHERE typeof(payload)='text'",
+            [],
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
+        Some(db)
+    } else {
+        None
+    };
+
+    for folder in ["queue", "failed"] {
+        let dir = home.join(folder);
+        if !dir.try_exists()? {
+            continue;
+        }
+        for file in fs::read_dir(dir)? {
+            let path = file?.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let id = legacy_id(folder, &path)?;
+            if let Some(db) = &db {
+                if db
+                    .prepare("SELECT 1 FROM events WHERE id=?1")?
+                    .exists([&id])?
+                {
+                    continue;
+                }
+            }
+            if serde_json::from_slice(&fs::read(path)?).is_ok_and(|v| valid_legacy_event(&v)) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 pub fn retry(home: &Path, opts: &SyncOptions) -> Result<SyncResult> {
@@ -521,4 +731,39 @@ fn run(home: &Path, opts: &SyncOptions, manual: bool) -> Result<SyncResult> {
     }
     result.left = counts(&db)?.queued;
     Ok(result)
+}
+
+#[test]
+fn hostname_removes_controls_and_respects_utf8_boundaries() {
+    assert_eq!(
+        clean_hostname("a\r\nb\u{7f}\u{85}c".into()).as_deref(),
+        Some("abc")
+    );
+    assert_eq!(clean_hostname(String::new()), None);
+    assert_eq!(clean_hostname("\0 \t".into()), None);
+    let prefix = "a".repeat(253);
+    assert_eq!(
+        clean_hostname(format!("{prefix}é!")),
+        Some(format!("{prefix}é"))
+    );
+    assert_eq!(clean_hostname(format!("{prefix}猫")), Some(prefix));
+}
+
+#[test]
+fn only_delivery_codes_can_leave_the_queue() {
+    for reason in [
+        "HTTP 399",
+        "HTTP 600",
+        "HTTP 401 token",
+        "timeout: secret",
+        "https://private",
+    ] {
+        assert_eq!(error_code(reason), "other");
+    }
+    assert_eq!(error_code("event rejected"), "rejected");
+    assert_eq!(error_code("HTTP 599"), "HTTP 599");
+    let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    assert!(
+        matches!(http_error(ureq::Error::Io(timeout)), Outcome::Retry(code) if code == "timeout")
+    );
 }

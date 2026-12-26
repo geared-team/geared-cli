@@ -1,12 +1,15 @@
 [package]
 name = "geared"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Sends Claude Code and Codex hook events to a Geared server, with a local queue and retries."
 license = "Apache-2.0"
 
 [dependencies]
 aws-lc-rs = "1"
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
+clap_complete = "4"
+hostname = "0.4.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 # aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

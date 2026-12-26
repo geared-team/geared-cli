@@ -1,4 +1,6 @@
-use geared::install::{geared_hook, hook_events, install, read_config, server_url};
+use geared::install::{
+    geared_hook, hook_events, install, install_selected, read_config, server_url, set_server,
+};
 use geared::update::{update, Updated};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -37,6 +39,141 @@ fn geared_commands(file: &Value) -> HashMap<String, Vec<String>> {
             (event.clone(), commands)
         })
         .collect()
+}
+
+#[test]
+fn selected_install_previews_only_the_requested_agent() {
+    let user = temp_dir("selected");
+    let home = user.join(".geared");
+    let exe = user.join("geared");
+    let run =
+        |agent, dry| install_selected(&home, &user, &exe, "https://old", None, Some(agent), dry);
+    assert!(run("other", false).is_err());
+    let codex = [
+        user.join(".codex/hooks.json"),
+        user.join(".codex/config.toml"),
+    ];
+    assert_eq!(run("codex", true).unwrap(), codex);
+    assert_eq!(fs::read_dir(&user).unwrap().count(), 0);
+    assert_eq!(run("codex", false).unwrap(), codex);
+    assert!(!user.join(".claude").exists());
+    fs::write(&codex[1], "[broken").unwrap();
+    assert!(run("codex", true).is_err());
+    assert_eq!(
+        run("claude_code", false).unwrap(),
+        [user.join(".claude/settings.json")]
+    );
+    assert_eq!(fs::read_to_string(&codex[1]).unwrap(), "[broken");
+    assert!(!codex[0].with_added_extension("before-geared").exists());
+}
+
+#[test]
+fn selected_agent_reuses_the_shared_token_only_for_the_same_server() {
+    let user = temp_dir("shared-token");
+    let home = user.join(".geared");
+    let exe = user.join("geared");
+    install(&home, &user, &exe, "https://old", Some("gt_old")).unwrap();
+    let codex = user.join(".codex/config.toml");
+    let run =
+        |server| install_selected(&home, &user, &exe, server, None, Some("codex"), false).unwrap();
+    run("https://old/");
+    assert_eq!(read_config(&home)["token"], "gt_old");
+    assert_eq!(
+        fs::read_to_string(&codex)
+            .unwrap()
+            .matches("Bearer gt_old")
+            .count(),
+        2
+    );
+    run("https://new");
+    assert_eq!(read_config(&home), json!({"server":"https://new"}));
+    assert!(!fs::read_to_string(&codex).unwrap().contains("gt_old"));
+    let claude = read(&user.join(".claude/settings.json"));
+    assert_eq!(claude["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"], "https://new");
+    assert!(claude["env"].get("OTEL_EXPORTER_OTLP_HEADERS").is_none());
+}
+
+#[test]
+fn server_changes_clear_credentials_only_when_the_destination_changes() {
+    let user = temp_dir("server-change");
+    let home = user.join(".geared");
+    let exe = user.join("geared");
+    fs::create_dir(user.join(".codex")).unwrap();
+    install(&home, &user, &exe, "https://old", Some("gt_secret")).unwrap();
+    let claude = user.join(".claude/settings.json");
+    let codex = user.join(".codex/config.toml");
+    set_server(&home, &user, &exe, "https://old/").unwrap();
+    assert_eq!(read_config(&home)["token"], "gt_secret");
+    for path in [&claude, &codex] {
+        assert!(fs::read_to_string(path).unwrap().contains("gt_secret"));
+    }
+    set_server(&home, &user, &exe, "https://new/").unwrap();
+    assert_eq!(read_config(&home), json!({"server": "https://new"}));
+    let env = &read(&claude)["env"];
+    assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "https://new");
+    assert!(env.get("OTEL_EXPORTER_OTLP_HEADERS").is_none());
+    let doc = fs::read_to_string(codex)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    for (key, signal) in [("exporter", "logs"), ("metrics_exporter", "metrics")] {
+        let http = &doc["otel"][key]["otlp-http"];
+        assert_eq!(
+            http["endpoint"].as_str().unwrap(),
+            format!("https://new/v1/{signal}")
+        );
+        assert!(http.get("headers").is_none());
+    }
+}
+
+#[test]
+fn server_changes_skip_agents_without_geared_hooks_and_reject_invalid_config() {
+    let user = temp_dir("server-unmanaged");
+    let home = user.join(".geared");
+    let exe = user.join("geared");
+    let config = home.join("config.json");
+    fs::create_dir(user.join(".claude")).unwrap();
+    let settings = user.join(".claude/settings.json");
+    let before = r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"https://other"}}"#;
+    fs::write(&settings, before).unwrap();
+    set_server(&home, &user, &exe, "https://new").unwrap();
+    assert_eq!(read_config(&home), json!({"server":"https://new"}));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+    assert!(!user.join(".codex").exists());
+    for bad in ["{", "[]", r#"{"server":3}"#, r#"{"token":[]}"#] {
+        fs::write(&config, bad).unwrap();
+        assert!(set_server(&home, &user, &exe, "https://new").is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), bad);
+    }
+}
+
+#[test]
+fn invalid_codex_settings_stop_all_writes() {
+    let user = temp_dir("preflight");
+    let home = user.join(".geared");
+    let exe = user.join("geared");
+    fs::create_dir(user.join(".codex")).unwrap();
+    install(&home, &user, &exe, "https://old", Some("gt_old")).unwrap();
+    let settings = user.join(".claude/settings.json");
+    let before = fs::read(&settings).unwrap();
+    fs::write(user.join(".codex/config.toml"), "[broken").unwrap();
+    assert!(set_server(&home, &user, &exe, "https://new").is_err());
+    fs::write(user.join(".codex/config.toml"), "").unwrap();
+    fs::write(
+        user.join(".codex/hooks.json"),
+        r#"{"hooks":{"Stop":[false]}}"#,
+    )
+    .unwrap();
+    assert!(set_server(&home, &user, &exe, "https://new").is_err());
+    for dry in [true, false] {
+        assert!(install_selected(&home, &user, &exe, "https://new", None, None, dry).is_err());
+    }
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert!(!settings.with_added_extension("before-geared").exists());
+    assert_eq!(
+        read_config(&home),
+        json!({"server":"https://old","token":"gt_old"})
+    );
 }
 
 #[test]
@@ -170,6 +307,8 @@ fn install_refuses_a_server_that_is_not_a_url_and_writes_nothing() {
     let (home, user) = (dir.join("geared"), dir.join("user"));
     for bad in [
         "https:://app.geared.team",
+        "https://user:secret@app.geared.team",
+        "https://app.geared.team/#fragment",
         "app.geared.team",
         "ftp://app.geared.team",
         "https://app.geared.team/setup",

@@ -18,7 +18,12 @@ pub const DEFAULT_SERVER: &str = "https://ingest.geared.team";
 /// http or https URL with a host and no path, such as `https:://host`.
 pub fn server_url(server: &str) -> Result<String, String> {
     let trimmed = server.trim().trim_end_matches('/');
-    let bad = || format!("{server} is not a server URL, such as {DEFAULT_SERVER}");
+    let bad = || {
+        format!("Use a server URL such as {DEFAULT_SERVER} without credentials, a path, a query, or a fragment.")
+    };
+    if trimmed.contains(['@', '#']) {
+        return Err(bad());
+    }
     let uri: ureq::http::Uri = trimmed.parse().map_err(|_| bad())?;
     let scheme_ok = matches!(uri.scheme_str(), Some("http" | "https"));
     let host_ok = uri.host().is_some_and(|h| !h.is_empty());
@@ -75,66 +80,189 @@ pub fn install(
     server: &str,
     token: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
-    let server = &server_url(server)?;
-    let codex = user_home.join(".codex");
-    let toml = codex.join("config.toml");
-    let telemetry = codex
-        .is_dir()
-        .then(|| prepare_codex(&toml, server, token))
-        .transpose()?;
-    let mut config = json!({ "server": server });
-    if let Some(token) = token {
-        config["token"] = json!(token);
+    install_selected(home, user_home, exe, server, token, None, false)
+}
+
+/// Return the selected settings paths. A dry run validates the same edits without saving them.
+pub fn install_selected(
+    home: &Path,
+    user_home: &Path,
+    exe: &Path,
+    server: &str,
+    token: Option<&str>,
+    agent: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, String> {
+    configure(
+        home,
+        user_home,
+        exe,
+        server,
+        Action::Install { agent, token },
+        dry_run,
+    )
+}
+
+enum Action<'a> {
+    Install {
+        agent: Option<&'a str>,
+        token: Option<&'a str>,
+    },
+    SetServer,
+}
+
+/// Change the server for the client and agents with Geared hooks.
+pub fn set_server(home: &Path, user_home: &Path, exe: &Path, server: &str) -> Result<(), String> {
+    configure(home, user_home, exe, server, Action::SetServer, false).map(|_| ())
+}
+
+fn configure(
+    home: &Path,
+    user_home: &Path,
+    exe: &Path,
+    server: &str,
+    action: Action,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let server = server_url(server)?;
+    let path = config_path(home);
+    let mut config = read_object(&path, read_optional(&path)?.as_deref())?;
+    let previous = match config.get("server") {
+        None => DEFAULT_SERVER.to_owned(),
+        Some(v) => server_url(
+            v.as_str()
+                .ok_or_else(|| format!("invalid server in {}", path.display()))?,
+        )?,
+    };
+    if config.get("token").is_some_and(|t| !t.is_string()) {
+        return Err(format!("invalid token in {}", path.display()));
     }
-    write_private(&config_path(home), &config)
-        .map_err(|e| format!("cannot write {}: {e}", config_path(home).display()))?;
+    let saved = config["token"].as_str().filter(|_| server == previous);
 
-    let exe = &hook_exe(exe);
-    let mut changed = vec![];
-    let claude = user_home.join(".claude");
-    fs::create_dir_all(&claude).map_err(|e| format!("cannot create {}: {e}", claude.display()))?;
-    let settings = claude.join("settings.json");
-    merge_hooks(
-        &settings,
-        &hook_events("claude_code"),
-        &hook_command(exe, "claude_code"),
-        &telemetry_env(server, token),
-    )?;
-    changed.push(settings);
-
-    if let Some((original, updated)) = telemetry {
-        let hooks = codex.join("hooks.json");
-        merge_hooks(
-            &hooks,
-            &hook_events("codex"),
-            &hook_command(exe, "codex"),
-            &[],
-        )?;
-        changed.push(hooks);
-        save_codex(&toml, original, &updated)?;
-        changed.push(toml);
+    let both = &["claude_code", "codex"][..];
+    let (agents, token) = match action {
+        Action::SetServer => (&both[..0], saved),
+        Action::Install { agent: None, token } => {
+            let agents = if user_home.join(".codex").is_dir() {
+                both
+            } else {
+                &both[..1]
+            };
+            (agents, token)
+        }
+        Action::Install {
+            agent: Some(agent),
+            token,
+        } => {
+            let agents = match agent {
+                "claude_code" => &both[..1],
+                "codex" => &both[1..],
+                _ => return Err(format!("unknown agent {agent}. Use claude_code or codex.")),
+            };
+            (agents, token.or(saved))
+        }
+    };
+    let exe = hook_exe(exe);
+    let mut files = vec![];
+    let changed_target = previous != server || config["token"].as_str() != token;
+    for &agent in both {
+        let existing_only = !agents.contains(&agent);
+        if existing_only && !changed_target && !matches!(action, Action::SetServer) {
+            continue;
+        }
+        let claude = agent == "claude_code";
+        let settings = user_home.join(if claude {
+            ".claude/settings.json"
+        } else {
+            ".codex/hooks.json"
+        });
+        let original = read_optional(&settings)?;
+        if existing_only && original.is_none() {
+            continue;
+        }
+        let mut root = read_object(&settings, original.as_deref())?;
+        let env = if claude {
+            telemetry_env(&server, token)
+        } else {
+            vec![]
+        };
+        if !merge_hooks(
+            &settings,
+            &mut root,
+            &hook_events(agent),
+            &hook_command(&exe, agent),
+            &env,
+            existing_only,
+        )? {
+            continue;
+        }
+        let updated = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())? + "\n";
+        files.push((settings, original, updated));
+        if !claude {
+            let toml = user_home.join(".codex/config.toml");
+            let original = read_optional(&toml)?;
+            let updated = prepare_codex(&toml, original.as_deref(), &previous, &server, token)?;
+            files.push((toml, original, updated));
+        }
+    }
+    let changed = files.iter().map(|(path, _, _)| path.clone()).collect();
+    if !dry_run {
+        let token = token.map(Value::from);
+        config["server"] = json!(server);
+        if let Some(token) = token {
+            config["token"] = token;
+        } else {
+            config.as_object_mut().unwrap().shift_remove("token");
+        }
+        for (file, original, updated) in files {
+            if let Some(dir) = file.parent() {
+                fs::create_dir_all(dir)
+                    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            }
+            save_settings(&file, original, &updated)?;
+        }
+        write_private(&path, &config)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(changed)
 }
 
-fn prepare_codex(
-    path: &Path,
-    server: &str,
-    token: Option<&str>,
-) -> Result<(Option<String>, String), String> {
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
     let shown = path.display();
     if path.is_symlink() {
+        return Err(format!("cannot replace the symbolic link {shown}"));
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {shown}: {e}")),
+    }
+}
+
+fn read_object(path: &Path, text: Option<&str>) -> Result<Value, String> {
+    let Some(text) = text else {
+        return Ok(json!({}));
+    };
+    let shown = path.display();
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("{shown} is not JSON ({e}). Geared did not change it."))?;
+    if !root.is_object() {
         return Err(format!(
-            "cannot replace the symbolic link {shown} with a file that contains a token"
+            "{shown} is not a JSON object. Geared did not change it."
         ));
     }
-    let original = match fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {shown}: {e}")),
-    };
+    Ok(root)
+}
+
+fn prepare_codex(
+    path: &Path,
+    original: Option<&str>,
+    previous: &str,
+    server: &str,
+    token: Option<&str>,
+) -> Result<String, String> {
+    let shown = path.display();
     let mut doc = original
-        .as_deref()
         .unwrap_or_default()
         .parse::<DocumentMut>()
         .map_err(|_| format!("invalid TOML in {shown}"))?;
@@ -167,11 +295,27 @@ fn prepare_codex(
                 .ok_or_else(|| conflict(key))?;
             let previous_default = server == DEFAULT_SERVER
                 && current == format!("https://app.geared.team/v1/{signal}");
-            if exporter.len() != 1 || (current != endpoint && !previous_default) {
+            if exporter.len() != 1
+                || (current != endpoint
+                    && !previous_default
+                    && current != format!("{previous}/v1/{signal}"))
+            {
                 return Err(conflict(key));
             }
         }
         let http = subtable(exporter, "otlp-http").ok_or_else(|| conflict(key))?;
+        if http
+            .get("headers")
+            .is_some_and(|headers| !headers.is_table_like())
+        {
+            return Err(conflict(key));
+        }
+        if http
+            .get("endpoint")
+            .is_some_and(|v| v.as_str() != Some(&endpoint))
+        {
+            http.remove("headers");
+        }
         http.insert("endpoint", value(endpoint));
         http.insert("protocol", value("binary"));
         let token = token.filter(|t| !t.is_empty());
@@ -205,10 +349,10 @@ fn prepare_codex(
         .ok_or_else(|| conflict("tool_result"))?
         .insert("max_bytes", value(0));
 
-    Ok((original, doc.to_string()))
+    Ok(doc.to_string())
 }
 
-fn save_codex(path: &Path, original: Option<String>, updated: &str) -> Result<(), String> {
+fn save_settings(path: &Path, original: Option<String>, updated: &str) -> Result<(), String> {
     let shown = path.display();
     if let Some(text) = original {
         let backup = path.with_added_extension("before-geared");
@@ -298,6 +442,22 @@ fn shell_quote(text: &str) -> String {
 /// `geared`, maybe in quotes, and then the word `hook`. This finds the
 /// commands of `install`, of the Setup page and of older installs.
 pub fn geared_hook(command: &str) -> bool {
+    // A release asset can run under its download name before installation.
+    static EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let exe = EXE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|path| shell_quote(&hook_exe(&path).to_string_lossy()))
+    });
+    if exe
+        .as_deref()
+        .and_then(|path| command.strip_prefix(path))
+        .is_some_and(|args| {
+            args.starts_with(char::is_whitespace) && args.split_whitespace().next() == Some("hook")
+        })
+    {
+        return true;
+    }
     let words: Vec<&str> = command
         .split_whitespace()
         .map(|w| w.trim_matches(['\'', '"']))
@@ -311,40 +471,16 @@ pub fn geared_hook(command: &str) -> bool {
 /// It removes the Geared hooks that are in the file, on any event, and
 /// keeps every other hook and key. A group that only had Geared hooks goes
 /// away. Each of `env` is set in the `env` object, and its other keys stay.
-/// The first time, it saves the file as `<name>.before-geared`.
 fn merge_hooks(
     path: &Path,
+    settings: &mut Value,
     events: &[&str],
     command: &str,
     env: &[(String, String)],
-) -> Result<(), String> {
+    existing_only: bool,
+) -> Result<bool, String> {
     let shown = path.display();
-    let text = match fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {shown}: {e}")),
-    };
-    let mut settings: Value = match text.as_deref().map(str::trim) {
-        None | Some("") => json!({}),
-        Some(text) => serde_json::from_str(text)
-            .map_err(|e| format!("{shown} is not JSON ({e}). Geared did not change it."))?,
-    };
-    let Some(root) = settings.as_object_mut() else {
-        return Err(format!(
-            "{shown} is not a JSON object. Geared did not change it."
-        ));
-    };
-    if !env.is_empty() {
-        let vars = root.entry("env").or_insert_with(|| json!({}));
-        let Some(vars) = vars.as_object_mut() else {
-            return Err(format!(
-                "\"env\" in {shown} is not an object. Geared did not change it."
-            ));
-        };
-        for (key, value) in env {
-            vars.insert(key.clone(), json!(value));
-        }
-    }
+    let root = settings.as_object_mut().unwrap();
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let Some(hooks) = hooks.as_object_mut() else {
         return Err(format!(
@@ -352,19 +488,29 @@ fn merge_hooks(
         ));
     };
 
-    let emptied = remove_geared_hooks(hooks);
+    for (event, groups) in hooks.iter() {
+        let groups = groups
+            .as_array()
+            .ok_or_else(|| format!("hooks.{event} in {shown} is not a list"))?;
+        for group in groups {
+            if !group["hooks"]
+                .as_array()
+                .is_some_and(|handlers| handlers.iter().all(Value::is_object))
+            {
+                return Err(format!("invalid hook group in hooks.{event} in {shown}"));
+            }
+        }
+    }
+    let (found, emptied) = remove_geared_hooks(hooks);
+    if existing_only && !found {
+        return Ok(false);
+    }
     for event in events {
         let groups = hooks.entry(*event).or_insert_with(|| json!([]));
-        if !groups.is_array() {
-            return Err(format!(
-                "\"hooks.{event}\" in {shown} is not a list. Geared did not change it."
-            ));
-        }
-        if let Some(groups) = groups.as_array_mut() {
-            groups.push(
-                json!({ "hooks": [{ "type": "command", "command": command, "timeout": 3 }] }),
-            );
-        }
+        groups
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 3 }] }));
     }
     // An event that only Geared used, and that is not in `events`, goes
     // away. `shift_remove` keeps the order of the other events.
@@ -374,24 +520,30 @@ fn merge_hooks(
         }
     }
 
-    if text.is_some() {
-        let backup = path.with_file_name(format!(
-            "{}.before-geared",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        if !backup.exists() {
-            fs::copy(path, &backup)
-                .map_err(|e| format!("cannot save {}: {e}", backup.display()))?;
+    if !env.is_empty() {
+        let vars = root.entry("env").or_insert_with(|| json!({}));
+        let Some(vars) = vars.as_object_mut() else {
+            return Err(format!(
+                "\"env\" in {shown} is not an object. Geared did not change it."
+            ));
+        };
+        for signal in ["LOGS", "METRICS"] {
+            vars.shift_remove(&format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"));
+            vars.shift_remove(&format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"));
+        }
+        vars.shift_remove("OTEL_EXPORTER_OTLP_HEADERS");
+        for (key, value) in env {
+            vars.insert(key.clone(), json!(value));
         }
     }
-    let pretty = serde_json::to_string_pretty(&settings).unwrap_or_default() + "\n";
-    write_atomic(path, pretty.as_bytes(), None).map_err(|e| format!("cannot write {shown}: {e}"))
+    Ok(true)
 }
 
 /// Removes every handler that runs `geared hook`. A group that becomes
 /// empty this way goes away. Other groups stay as they are. Returns the
 /// events whose list became empty.
-fn remove_geared_hooks(hooks: &mut Map<String, Value>) -> Vec<String> {
+fn remove_geared_hooks(hooks: &mut Map<String, Value>) -> (bool, Vec<String>) {
+    let mut found = false;
     let mut emptied = vec![];
     for (event, groups) in hooks.iter_mut() {
         let Some(list) = groups.as_array_mut() else {
@@ -404,13 +556,14 @@ fn remove_geared_hooks(hooks: &mut Map<String, Value>) -> Vec<String> {
             };
             let count = handlers.len();
             handlers.retain(|h| !geared_hook(h["command"].as_str().unwrap_or("")));
+            found |= count != handlers.len();
             count == handlers.len() || !handlers.is_empty()
         });
         if before > 0 && list.is_empty() {
             emptied.push(event.clone());
         }
     }
-    emptied
+    (found, emptied)
 }
 
 /// Writes the config with mode 0600, because it holds the token.
