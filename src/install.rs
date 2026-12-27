@@ -10,8 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut, InlineTable, Item, TableLike};
 
-/// The server when `geared install` and `geared hook` get no `--server`
-/// and the config has none.
+/// The default for a new installation.
 pub const DEFAULT_SERVER: &str = "https://ingest.geared.team";
 
 /// The server URL without a trailing slash, or an error when it is not an
@@ -62,14 +61,29 @@ fn config_path(home: &Path) -> PathBuf {
     home.join("config.json")
 }
 
-/// The config of the client: `server` and `token`. An empty object when the
-/// file is missing or is not JSON, so a hook never fails because of it.
-pub fn read_config(home: &Path) -> Value {
-    fs::read_to_string(config_path(home))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+pub fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Only a missing file means the client has no configuration.
+pub fn read_config(home: &Path) -> Result<Value, String> {
+    let path = config_path(home);
+    let Some(text) = read_optional(&path)? else {
+        return Ok(json!({}));
+    };
+    let mut config = read_object(&path, Some(&text))?;
+    let server = config["server"]
+        .as_str()
+        .and_then(|s| server_url(s).ok())
+        .ok_or_else(|| format!("invalid server in {}", path.display()))?;
+    config["server"] = Value::String(server);
+    if config
+        .get("token")
+        .is_some_and(|v| !v.as_str().is_some_and(valid_token))
+    {
+        return Err(format!("invalid token in {}", path.display()));
+    }
+    Ok(config)
 }
 
 /// The settings files that `install` changed.
@@ -126,17 +140,8 @@ fn configure(
 ) -> Result<Vec<PathBuf>, String> {
     let server = server_url(server)?;
     let path = config_path(home);
-    let mut config = read_object(&path, read_optional(&path)?.as_deref())?;
-    let previous = match config.get("server") {
-        None => DEFAULT_SERVER.to_owned(),
-        Some(v) => server_url(
-            v.as_str()
-                .ok_or_else(|| format!("invalid server in {}", path.display()))?,
-        )?,
-    };
-    if config.get("token").is_some_and(|t| !t.is_string()) {
-        return Err(format!("invalid token in {}", path.display()));
-    }
+    let mut config = read_config(home)?;
+    let previous = config["server"].as_str().unwrap_or(DEFAULT_SERVER);
     let saved = config["token"].as_str().filter(|_| server == previous);
 
     let both = &["claude_code", "codex"][..];
@@ -201,7 +206,7 @@ fn configure(
         if !claude {
             let toml = user_home.join(".codex/config.toml");
             let original = read_optional(&toml)?;
-            let updated = prepare_codex(&toml, original.as_deref(), &previous, &server, token)?;
+            let updated = prepare_codex(&toml, original.as_deref(), previous, &server, token)?;
             files.push((toml, original, updated));
         }
     }
@@ -531,6 +536,7 @@ fn merge_hooks(
             vars.shift_remove(&format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"));
             vars.shift_remove(&format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"));
         }
+        vars.shift_remove("OTEL_LOG_USER_PROMPTS");
         vars.shift_remove("OTEL_EXPORTER_OTLP_HEADERS");
         for (key, value) in env {
             vars.insert(key.clone(), json!(value));

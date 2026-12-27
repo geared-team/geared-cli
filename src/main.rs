@@ -1,7 +1,7 @@
 mod doctor;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use geared::install::{self, read_config, DEFAULT_SERVER};
+use geared::install::{self, DEFAULT_SERVER};
 use geared::update::{self, Updated, VERSION};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -19,8 +19,9 @@ struct Cli {
 enum Action {
     /// Configure Claude Code and Codex on this machine.
     Install {
-        #[arg(long, default_value=DEFAULT_SERVER, value_parser=install::server_url)]
-        server: String,
+        /// Use the saved server by default. New installations use https://ingest.geared.team.
+        #[arg(long, value_parser=install::server_url)]
+        server: Option<String>,
         /// Configure only this agent.
         #[arg(long, value_parser=["claude-code","claude_code","codex"])]
         agent: Option<String>,
@@ -101,7 +102,7 @@ struct Hook {
 }
 
 fn token_value(s: String) -> String {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()) {
+    if !install::valid_token(&s) {
         clap::Error::raw(
             clap::error::ErrorKind::ValueValidation,
             "expected a nonempty token without spaces\n",
@@ -119,18 +120,22 @@ fn stdin_token() -> String {
     token_value(line.trim_end_matches(['\n', '\r']).to_owned())
 }
 
-fn target(config: &Value) -> String {
-    install::server_url(config["server"].as_str().unwrap_or(DEFAULT_SERVER))
-        .unwrap_or_else(|_| fail("invalid server in config.json"))
+fn read_config(home: &Path) -> Value {
+    install::read_config(home).unwrap_or_else(|e| fail(&e))
+}
+
+fn target(config: &Value) -> &str {
+    config["server"]
+        .as_str()
+        .unwrap_or_else(|| fail("missing config.json. Run geared install with --server."))
 }
 
 fn hook_target(args: Hook, config: &Value) -> geared::HookOptions {
-    let configured = target(config);
-    let server = args.server.unwrap_or_else(|| configured.clone());
+    let server = args.server.unwrap_or_else(|| target(config).to_owned());
     let token = args.token.map(token_value).or_else(|| {
         config["token"]
             .as_str()
-            .filter(|_| server == configured)
+            .filter(|_| config["server"] == server)
             .map(String::from)
     });
     geared::HookOptions {
@@ -234,6 +239,16 @@ fn main() {
             token_stdin,
             dry_run,
         } => {
+            let config = read_config(&home);
+            let server = server
+                .as_deref()
+                .or(config["server"].as_str())
+                .unwrap_or_else(|| {
+                    if !doctor::agents(&user).is_empty() || home.join("events.db").exists() {
+                        fail("missing config.json for an existing installation. Specify --server.");
+                    }
+                    DEFAULT_SERVER
+                });
             let token = if token_stdin {
                 Some(stdin_token())
             } else {
@@ -244,8 +259,12 @@ fn main() {
                 &home,
                 &user,
                 &current_exe(),
-                &server,
-                token.as_deref(),
+                server,
+                token.as_deref().or_else(|| {
+                    config["token"]
+                        .as_str()
+                        .filter(|_| config["server"] == server)
+                }),
                 agent.as_deref(),
                 dry_run,
             )

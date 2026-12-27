@@ -4,8 +4,10 @@ use std::{fs, path::Path, time::Duration};
 use toml_edit::{DocumentMut, Item};
 
 pub fn check(home: &Path, user_home: &Path) -> Vec<(String, bool)> {
-    let config = install::read_config(home);
-    let target = target(&config);
+    let config = install::read_config(home).ok();
+    let target = config
+        .as_ref()
+        .and_then(|c| Some((c["server"].as_str()?, c["token"].as_str())));
     let mut checks = vec![
         ("Local configuration".into(), target.is_some()),
         ("Queue writability".into(), queue_writable(home)),
@@ -17,21 +19,21 @@ pub fn check(home: &Path, user_home: &Path) -> Vec<(String, bool)> {
     }
     for (name, ok, settings) in installed {
         checks.push((format!("{name} hooks"), ok));
-        if let Some((server, token)) = &target {
+        if let Some((server, token)) = target {
             let telemetry = if name == "Claude Code" {
                 let env = &settings["env"];
-                install::telemetry_env(server, *token)
+                install::telemetry_env(server, token)
                     .iter()
                     .all(|(key, value)| env[key] == *value)
                     && (token.is_some() || env.get("OTEL_EXPORTER_OTLP_HEADERS").is_none())
             } else {
-                codex_otel(&user_home.join(".codex/config.toml"), server, *token)
+                codex_otel(&user_home.join(".codex/config.toml"), server, token)
             };
             checks.push((format!("{name} OpenTelemetry"), telemetry));
         }
     }
     if let Some((server, token)) = target {
-        checks.push(probe(&server, token));
+        checks.push(probe(server, token));
     }
     checks
 }
@@ -81,21 +83,6 @@ fn handlers(groups: &Value) -> impl Iterator<Item = (&Value, &Value, &str)> {
                 install::geared_hook(cmd).then_some((group, hook, cmd))
             })
     })
-}
-
-fn target(config: &Value) -> Option<(String, Option<&str>)> {
-    let server = install::server_url(config["server"].as_str()?).ok()?;
-    let token = match config.get("token") {
-        None => None,
-        Some(value) => {
-            let token = value.as_str()?;
-            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-                return None;
-            }
-            Some(token)
-        }
-    };
-    Some((server, token))
 }
 
 fn settings(path: &Path) -> Value {

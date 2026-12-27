@@ -77,7 +77,7 @@ fn selected_agent_reuses_the_shared_token_only_for_the_same_server() {
     let run =
         |server| install_selected(&home, &user, &exe, server, None, Some("codex"), false).unwrap();
     run("https://old/");
-    assert_eq!(read_config(&home)["token"], "gt_old");
+    assert_eq!(read_config(&home).unwrap()["token"], "gt_old");
     assert_eq!(
         fs::read_to_string(&codex)
             .unwrap()
@@ -86,7 +86,7 @@ fn selected_agent_reuses_the_shared_token_only_for_the_same_server() {
         2
     );
     run("https://new");
-    assert_eq!(read_config(&home), json!({"server":"https://new"}));
+    assert_eq!(read_config(&home).unwrap(), json!({"server":"https://new"}));
     assert!(!fs::read_to_string(&codex).unwrap().contains("gt_old"));
     let claude = read(&user.join(".claude/settings.json"));
     assert_eq!(claude["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"], "https://new");
@@ -103,12 +103,15 @@ fn server_changes_clear_credentials_only_when_the_destination_changes() {
     let claude = user.join(".claude/settings.json");
     let codex = user.join(".codex/config.toml");
     set_server(&home, &user, &exe, "https://old/").unwrap();
-    assert_eq!(read_config(&home)["token"], "gt_secret");
+    assert_eq!(read_config(&home).unwrap()["token"], "gt_secret");
     for path in [&claude, &codex] {
         assert!(fs::read_to_string(path).unwrap().contains("gt_secret"));
     }
     set_server(&home, &user, &exe, "https://new/").unwrap();
-    assert_eq!(read_config(&home), json!({"server": "https://new"}));
+    assert_eq!(
+        read_config(&home).unwrap(),
+        json!({"server": "https://new"})
+    );
     let env = &read(&claude)["env"];
     assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "https://new");
     assert!(env.get("OTEL_EXPORTER_OTLP_HEADERS").is_none());
@@ -137,7 +140,7 @@ fn server_changes_skip_agents_without_geared_hooks_and_reject_invalid_config() {
     let before = r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"https://other"}}"#;
     fs::write(&settings, before).unwrap();
     set_server(&home, &user, &exe, "https://new").unwrap();
-    assert_eq!(read_config(&home), json!({"server":"https://new"}));
+    assert_eq!(read_config(&home).unwrap(), json!({"server":"https://new"}));
     assert_eq!(fs::read_to_string(&settings).unwrap(), before);
     assert!(!user.join(".codex").exists());
     for bad in ["{", "[]", r#"{"server":3}"#, r#"{"token":[]}"#] {
@@ -171,7 +174,7 @@ fn invalid_codex_settings_stop_all_writes() {
     assert_eq!(fs::read(&settings).unwrap(), before);
     assert!(!settings.with_added_extension("before-geared").exists());
     assert_eq!(
-        read_config(&home),
+        read_config(&home).unwrap(),
         json!({"server":"https://old","token":"gt_old"})
     );
 }
@@ -278,7 +281,7 @@ fn install_keeps_other_hooks_and_keys_and_runs_again_without_duplicates() {
 
     // The config holds the server and the token, and only the person can read it.
     assert_eq!(
-        read_config(&home),
+        read_config(&home).unwrap(),
         json!({ "server": "https://geared.example", "token": "gt_new" })
     );
     #[cfg(unix)]
@@ -379,7 +382,7 @@ fn install_adds_the_codex_hooks_only_when_codex_is_there() {
     install(&home, &user, &exe, "http://127.0.0.1:4000", None).unwrap();
     assert!(!user.join(".codex").exists());
     assert_eq!(
-        read_config(&home),
+        read_config(&home).unwrap(),
         json!({ "server": "http://127.0.0.1:4000" })
     );
     // No file before, so no backup.
@@ -753,7 +756,7 @@ fn install_uses_the_ingest_host_for_hooks_and_both_exporters() {
     let exe = Path::new(env!("CARGO_BIN_EXE_geared"));
     for (case, args, expected) in [
         ("default", vec!["install"], "https://ingest.geared.team"),
-        ("upgrade", vec!["install"], "https://ingest.geared.team"),
+        ("upgrade", vec!["install"], "https://app.geared.team"),
         (
             "explicit",
             vec!["install", "--server", "https://self.example"],
@@ -790,5 +793,124 @@ fn install_uses_the_ingest_host_for_hooks_and_both_exporters() {
                 format!("{expected}/v1/{signal}")
             );
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reinstall_keeps_private_hooks_and_exporters_on_the_saved_server() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_geared"));
+    let user = temp_dir("private-reinstall");
+    fs::create_dir(user.join(".codex")).unwrap();
+    let server = "https://private.example:8443";
+    let claude = user.join(".claude/settings.json");
+    fs::create_dir(user.join(".claude")).unwrap();
+    fs::write(
+        &claude,
+        json!({"env":{
+            "OTEL_LOG_USER_PROMPTS":"1",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT":"https://ingest.geared.team/v1/logs",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS":"Authorization=Bearer gt_stale"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(run(exe, &user, &["config", "set", "server", server])
+        .status
+        .success());
+    for args in [
+        &["install", "--token", "gt_first"][..],
+        &["install"],
+        &["install", "--agent", "codex", "--token", "gt_second"],
+    ] {
+        let output = run(exe, &user, args);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("gt_"));
+        let token = if args.contains(&"gt_second") {
+            "gt_second"
+        } else {
+            "gt_first"
+        };
+        assert_eq!(
+            read(&user.join(".geared/config.json")),
+            json!({"server":server,"token":token})
+        );
+        let settings = read(&claude);
+        let env = &settings["env"];
+        assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], server);
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_HEADERS"],
+            format!("Authorization=Bearer {token}")
+        );
+        assert!(env.get("OTEL_LOG_USER_PROMPTS").is_none());
+        assert!(!env.to_string().contains("geared.team"));
+        assert!(!env.to_string().contains("gt_stale"));
+        for file in [settings, read(&user.join(".codex/hooks.json"))] {
+            let hooks = file["hooks"].to_string();
+            assert!(hooks.contains(" hook --agent "));
+            assert!(!hooks.contains("--server") && !hooks.contains("gt_"));
+        }
+        let doc = fs::read_to_string(user.join(".codex/config.toml"))
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let otel = &doc["otel"];
+        for (key, signal) in [("exporter", "logs"), ("metrics_exporter", "metrics")] {
+            let http = &otel[key]["otlp-http"];
+            assert_eq!(
+                http["endpoint"].as_str().unwrap(),
+                format!("{server}/v1/{signal}")
+            );
+            assert_eq!(
+                http["headers"]["Authorization"].as_str().unwrap(),
+                format!("Bearer {token}")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_or_lost_configuration_never_selects_a_hosted_server() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_geared"));
+    let user = temp_dir("broken-config");
+    let home = user.join(".geared");
+    let path = home.join("config.json");
+    assert!(run(
+        exe,
+        &user,
+        &["install", "--server", "https://private.example"]
+    )
+    .status
+    .success());
+    let settings = user.join(".claude/settings.json");
+    let before = fs::read(&settings).unwrap();
+    fs::remove_file(&path).unwrap();
+    for bad in [
+        None,
+        Some("{"),
+        Some("[]"),
+        Some("{}"),
+        Some(r#"{"token":"gt_secret"}"#),
+        Some(r#"{"server":false}"#),
+        Some(r#"{"server":"https://private.example","token":"gt_secret bad"}"#),
+    ] {
+        if let Some(text) = bad {
+            fs::write(&path, text).unwrap();
+        }
+        for args in [
+            &["install"][..],
+            &["hook", "--agent", "claude_code"],
+            &["config", "show"],
+            &["status", "--json"],
+        ] {
+            let out = run(exe, &user, args);
+            assert!(!out.status.success(), "{args:?} {bad:?}");
+            assert!(out.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("gt_secret"));
+        }
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), bad);
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        assert!(!home.join("events.db").exists());
     }
 }

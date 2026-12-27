@@ -202,7 +202,7 @@ pub(super) fn enqueue(
         .as_ref()
         .map(|token| format!("Bearer {token}"))
         .unwrap_or_default();
-    let auth = binding(&opts.server, &auth, &install::read_config(home));
+    let auth = binding(&opts.server, &auth, &install::read_config(home)?);
     let target = destination(&tx, &opts.server, &auth)?;
     headers["x-geared-device-id"] = Value::String(device_id(&tx)?);
     headers["x-geared-client-version"] = json!(crate::update::VERSION);
@@ -254,7 +254,7 @@ fn migrate(db: &mut Connection, home: &Path) -> Result<usize> {
             }
         }
     }
-    let config = install::read_config(home);
+    let config = install::read_config(home)?;
     let mut rejected = 0;
     for folder in ["queue", "failed"] {
         let dir = home.join(folder);
@@ -697,10 +697,9 @@ fn run(home: &Path, opts: &SyncOptions, manual: bool) -> Result<SyncResult> {
         )?;
     }
     let client = crate::agent(opts.timeout, opts.timeout);
-    let config = install::read_config(home);
     while started.elapsed() < opts.budget {
         if let Some(batch) = next_batch(&db)? {
-            let outcomes = batch.send(&client, &config);
+            let outcomes = batch.send(&client, &install::read_config(home)?);
             record(&mut db, opts, &batch, outcomes, &mut result)?;
         } else {
             let next: Option<i64> =

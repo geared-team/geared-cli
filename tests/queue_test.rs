@@ -1235,14 +1235,18 @@ fn rotation_preserves_events_for_the_original_server_and_token() {
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", original.local_addr().unwrap());
     let changed = format!("http://{}", other.local_addr().unwrap());
-    let save = |server: &str, token: &str| {
-        fs::write(
-            home.join("config.json"),
-            json!({"server":server,"token":token}).to_string(),
-        )
-        .unwrap()
+    let install = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_geared"))
+            .env("HOME", &home)
+            .env("GEARED_HOME", &home)
+            .arg("install")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("gt_"));
     };
-    save(&url, "gt_abc");
+    install(&["--server", &url, "--token", "gt_abc"]);
     let id = queue_event(&home, &event("git commit -m a"), &opts(&url))
         .unwrap()
         .unwrap();
@@ -1256,11 +1260,19 @@ fn rotation_preserves_events_for_the_original_server_and_token() {
     for listener in [&original, &other] {
         listener.set_nonblocking(true).unwrap();
     }
-    save(&url, "gt_other");
+    fs::write(home.join("config.json"), "{").unwrap();
+    assert!(sync(&home, &fast()).is_err());
+    assert_eq!(entry(&home, &id), payload);
+    fs::write(
+        home.join("config.json"),
+        json!({"server":url,"token":"gt_abc"}).to_string(),
+    )
+    .unwrap();
+    install(&["--token", "gt_other"]);
     let r = sync(&home, &fast()).unwrap();
     assert_eq!((r.sent, r.rejected, r.left), (0, 1, 0));
     assert_eq!(entry(&home, &id), payload);
-    save(&changed, "gt_abc");
+    install(&["--server", &changed, "--token", "gt_abc"]);
     let r = geared::retry(&home, &fast()).unwrap();
     assert_eq!((r.sent, r.rejected, r.left), (0, 1, 0));
     assert_eq!(status(&home).unwrap().failed, 1);
@@ -1269,7 +1281,7 @@ fn rotation_preserves_events_for_the_original_server_and_token() {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
-    save(&url, "gt_abc");
+    install(&["--server", &url, "--token", "gt_abc"]);
     original.set_nonblocking(false).unwrap();
     let server = std::thread::spawn(move || {
         let (socket, _) = original.accept().unwrap();
