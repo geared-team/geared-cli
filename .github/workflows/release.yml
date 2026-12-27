@@ -120,7 +120,7 @@ jobs:
             echo "The client version $full is not $VERSION+${GITHUB_SHA::12}." >&2
             exit 1
           fi
-          printf '# geared %s\n\nThe Geared client. Run: geared install --server <your Geared URL> --token <token>\nSource and documentation: https://github.com/%s\n' \
+          printf '# geared %s\n\nThe Geared client. Run: geared install --server https://geared.example.com --token-stdin < /path/to/token\nSource and documentation: https://github.com/%s\n' \
             "$VERSION" "$GITHUB_REPOSITORY" > README.md
           cp ../LICENSE LICENSE
           jq -n --arg v "$full" '{version: $v, targets: {}}' > latest.json

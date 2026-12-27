@@ -1226,29 +1226,73 @@ fn import_is_idempotent_and_preserves_failed_events_and_unfinished_writes() {
 }
 
 #[test]
-fn a_new_account_cannot_claim_an_old_accounts_events() {
+fn rotation_preserves_events_for_the_original_server_and_token() {
+    use std::io::{BufReader, ErrorKind, Write};
+    use std::net::TcpListener;
+
     let home = temp_home("rotate");
-    let url = closed_port();
-    let save = |token: &str| {
+    let original = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", original.local_addr().unwrap());
+    let changed = format!("http://{}", other.local_addr().unwrap());
+    let save = |server: &str, token: &str| {
         fs::write(
             home.join("config.json"),
-            json!({"server":url,"token":token}).to_string(),
+            json!({"server":server,"token":token}).to_string(),
         )
         .unwrap()
     };
-    save("gt_abc");
-    queue_event(&home, &event("git commit -m a"), &opts(&url)).unwrap();
+    save(&url, "gt_abc");
+    let id = queue_event(&home, &event("git commit -m a"), &opts(&url))
+        .unwrap()
+        .unwrap();
+    let payload = entry(&home, &id);
     let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
     let auth: String = db
         .query_row("SELECT auth FROM destinations", [], |r| r.get(0))
         .unwrap();
     assert!(!auth.contains("gt_abc"));
-    save("gt_other");
+
+    for listener in [&original, &other] {
+        listener.set_nonblocking(true).unwrap();
+    }
+    save(&url, "gt_other");
     let r = sync(&home, &fast()).unwrap();
-    assert_eq!((r.rejected, r.left), (1, 0));
-    save("gt_abc");
+    assert_eq!((r.sent, r.rejected, r.left), (0, 1, 0));
+    assert_eq!(entry(&home, &id), payload);
+    save(&changed, "gt_abc");
     let r = geared::retry(&home, &fast()).unwrap();
-    assert_eq!((r.rejected, r.left), (0, 1));
+    assert_eq!((r.sent, r.rejected, r.left), (0, 1, 0));
+    assert_eq!(status(&home).unwrap().failed, 1);
+    assert_eq!(entry(&home, &id), payload);
+    for listener in [&original, &other] {
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    save(&url, "gt_abc");
+    original.set_nonblocking(false).unwrap();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = original.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let batch = read_batch(&mut stream);
+        assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["events"][0]["id"], id);
+        let body = json!({"accepted":[id],"rejected":[]}).to_string();
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let r = geared::retry(&home, &fast()).unwrap();
+    assert_eq!((r.sent, r.rejected, r.left), (1, 0, 0));
+    server.join().unwrap();
+    assert_eq!(status(&home).unwrap().failed, 0);
+    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 fn read_batch(stream: &mut std::io::BufReader<std::net::TcpStream>) -> Value {
