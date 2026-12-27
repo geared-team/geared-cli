@@ -1,3 +1,4 @@
+mod browser;
 mod doctor;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -25,6 +26,9 @@ enum Action {
         /// Configure only this agent.
         #[arg(long, value_parser=["claude-code","claude_code","codex"])]
         agent: Option<String>,
+        /// Sign in through your browser for https://ingest.geared.team.
+        #[arg(long, conflicts_with_all = ["token", "token_stdin"])]
+        browser: bool,
         /// Read the ingestion token from standard input.
         #[arg(long, conflicts_with = "token")]
         token_stdin: bool,
@@ -237,6 +241,7 @@ fn main() {
             agent,
             token,
             token_stdin,
+            browser,
             dry_run,
         } => {
             let config = read_config(&home);
@@ -249,7 +254,12 @@ fn main() {
                     }
                     DEFAULT_SERVER
                 });
-            let token = if token_stdin {
+            if browser && server != DEFAULT_SERVER {
+                fail("Use --browser only with https://ingest.geared.team.");
+            }
+            let token = if browser && !dry_run {
+                Some(browser::sign_in().unwrap_or_else(|e| fail(e)))
+            } else if token_stdin {
                 Some(stdin_token())
             } else {
                 token.map(token_value)

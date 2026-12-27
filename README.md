@@ -8,6 +8,21 @@ With Homebrew, on macOS or Linux:
 
 ```sh
 brew install geared-team/tap/geared-cli
+```
+
+For Geared Cloud, run the following command.
+
+```sh
+geared install --browser
+```
+
+The CLI shows a confirmation code and opens [the device page](https://app.geared.team/cloud/device). Open the link manually if the browser does not start. Sign in and confirm the code within 10 minutes. The CLI checks for approval every 5 seconds. After approval, it saves the new token and configures the agents.
+
+Only `https://ingest.geared.team` supports `--browser`. The CLI checks the saved server unless you specify `--server`. Do not combine `--browser` with `--token` or `--token-stdin`. With `--dry-run`, the CLI skips sign-in and writes no files.
+
+For a self-hosted server, use an ingest token from the Setup page.
+
+```sh
 geared install --server https://geared.example.com --token-stdin < /path/to/token
 ```
 
@@ -21,7 +36,7 @@ curl -fsSL <your Geared URL>/install.sh | sh -s -- <token>
 
 The script puts the client in `~/.local/bin/geared`, checks its SHA-256 and runs `geared install`.
 
-Use an ingest token from the Setup page. Keep the token file private. Restart the configured agents after installation.
+Keep the token file private. Restart the configured agents after installation.
 
 ## Update
 

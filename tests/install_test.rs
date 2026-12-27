@@ -900,6 +900,7 @@ fn broken_or_lost_configuration_never_selects_a_hosted_server() {
         }
         for args in [
             &["install"][..],
+            &["install", "--browser"],
             &["hook", "--agent", "claude_code"],
             &["config", "show"],
             &["status", "--json"],
@@ -912,5 +913,45 @@ fn broken_or_lost_configuration_never_selects_a_hosted_server() {
         assert_eq!(fs::read_to_string(&path).ok().as_deref(), bad);
         assert_eq!(fs::read(&settings).unwrap(), before);
         assert!(!home.join("events.db").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn browser_install_checks_credentials_and_destination_before_sign_in() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_geared"));
+    let user = temp_dir("browser");
+    for args in [
+        &["install", "--browser", "--token", "gt_secret"][..],
+        &["install", "--browser", "--token-stdin"],
+    ] {
+        let out = run(exe, &user, args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("gt_secret"));
+    }
+    assert!(run(exe, &user, &["install", "--browser", "--dry-run"])
+        .status
+        .success());
+    assert_eq!(fs::read_dir(&user).unwrap().count(), 0);
+    let home = user.join(".geared");
+    fs::create_dir(&home).unwrap();
+    let config = home.join("config.json");
+    let saved = r#"{"server":"https://private.example","token":"gt_old"}"#;
+    fs::write(&config, saved).unwrap();
+    for args in [
+        &["install", "--browser"][..],
+        &[
+            "install",
+            "--browser",
+            "--server",
+            "https://ingest.geared.team.example",
+        ],
+    ] {
+        let out = run(exe, &user, args);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("only with https://ingest.geared.team")
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), saved);
     }
 }
