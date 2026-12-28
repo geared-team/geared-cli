@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   ci:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     uses: ./.github/workflows/ci.yml
 
   # On a tag, the tag must be "v" and the version in Cargo.toml.
@@ -123,8 +123,9 @@ jobs:
           if-no-files-found: error
 
   release:
+    concurrency: publish-cli
     needs: [ci, version, package]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -160,32 +161,10 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" --clobber "${files[@]}"
           else
-            gh release create "$TAG" --verify-tag --title "geared $VERSION" \
+            # A previous build can finish after a newer version.
+            current=$(gh release view --json tagName --jq .tagName)
+            latest=false
+            if dpkg --compare-versions "$VERSION" gt "${current#v}"; then latest=true; fi
+            gh release create "$TAG" --latest="$latest" --verify-tag --title "geared $VERSION" \
               --notes "Install with: brew install geared-team/tap/geared-cli" "${files[@]}"
           fi
-      # TAP_TOKEN: a fine-grained token with contents read and write on
-      # geared-team/homebrew-tap. Without it the release still passes.
-      - name: Update the Homebrew formula
-        env:
-          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::TAP_TOKEN is not set, so the Homebrew formula did not change."
-            exit 0
-          fi
-          sh packaging/render-formula.sh "$VERSION" dist/checksums.txt > geared-cli.rb
-          gh auth setup-git
-          tap="$(mktemp -d)"
-          git clone https://github.com/geared-team/homebrew-tap.git "$tap"
-          mkdir -p "$tap/Formula"
-          cp geared-cli.rb "$tap/Formula/geared-cli.rb"
-          cd "$tap"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/geared-cli.rb
-          if git diff --cached --quiet; then
-            echo "The formula already has geared $VERSION."
-            exit 0
-          fi
-          git commit -m "feat: geared-cli $VERSION"
-          git push origin HEAD:main

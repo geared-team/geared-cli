@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"] # The release workflow calls CI for version tags.
+    branches-ignore: [main] # Release Please calls CI on main.
   pull_request:
   workflow_call:
 

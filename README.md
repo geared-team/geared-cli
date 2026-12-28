@@ -191,8 +191,13 @@ To test against a running Geared server, run `GEARED_TEST_SERVER=http://localhos
 
 ## Release
 
-1. Raise `version` in `Cargo.toml` and merge the change to `main`.
-2. Push the tag `v<version>`, for example `v0.2.0`.
+Each push to `main` runs CI. The workflow uses the Release Please library to read conventional commits since the last version tag.
+
+- Use `fix:` or `perf:` for a patch release.
+- Use `feat:` for a minor release.
+- Use `!` before the colon for a breaking change. This change increments the minor version before 1.0 and the major version after that.
+
+Documentation and CI changes alone do not trigger a release. After CI passes, the workflow updates both Cargo files and pushes the version commit and tag together. If the release fails, run the Release workflow again on that tag.
 
 The release workflow builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on macOS, and `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with `cargo zigbuild` on a Linux runner of each CPU. It publishes the GitHub Release with these files:
 
@@ -205,9 +210,9 @@ The release workflow builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on 
 - `checksums.txt` lists the SHA-256 hashes of these 18 files, including `latest.json`.
 - `checksums.txt.sigstore.json` contains the Cosign signature and verification material.
 
-The workflow verifies the signature before publication. Then it writes the formula from `packaging/geared-cli.rb.tmpl` and pushes it to `geared-team/homebrew-tap`. This step needs the `TAP_TOKEN` secret.
+The workflow verifies the signature before publication. The Homebrew tap checks for new releases every 30 minutes. It verifies the signed checksums before it updates the formula.
 
-A pull request that changes the build, or a manual run of the workflow, builds the 4 targets and publishes nothing.
+A pull request that changes the build, or a manual run on a branch, builds the 4 targets and publishes nothing.
 
 The inventory uses the locked Cargo graph for each target. It marks build dependencies and procedural macros as excluded from runtime scope. It does not inventory the Rust toolchain or the system libraries separately.
 
