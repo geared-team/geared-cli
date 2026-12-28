@@ -151,18 +151,36 @@ fn hook_target(args: Hook, config: &Value) -> geared::HookOptions {
     }
 }
 
+fn loss_json(loss: Option<(&str, i64)>) -> Option<Value> {
+    loss.map(|(code, time)| json!({"code":code,"at_ms":time}))
+}
+
 fn status(home: &Path, output: Output) {
     let config = read_config(home);
     let server = target(&config);
     let agents = doctor::agents(&geared::user_home());
-    let s = geared::status(home).unwrap_or_else(|e| fail(&e.to_string()));
+    let loss = geared::Status::enqueue_loss(home);
+    if !output.json {
+        if let Some((code, time)) = loss {
+            println!("Lost hook event: {code} at {time} ms since Unix epoch. Run geared doctor.");
+        }
+    }
+    let s = geared::status(home).unwrap_or_else(|e| {
+        if output.json {
+            println!(
+                "{}",
+                json!({"error":"queue_unavailable","enqueue_loss":loss_json(loss)})
+            );
+        }
+        fail(&e.to_string())
+    });
     if output.json {
         println!(
             "{}",
             json!({"device":{"hostname":s.hostname,"id":s.device_id},"version":VERSION,"server":server,
             "agents":agents.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
             "queue":{"pending":s.queued,"delayed":s.delayed,"failed":s.failed},
-            "last_delivery_at_ms":s.last_delivery_at,"last_error":s.last_error})
+            "enqueue_loss":loss_json(loss),"last_delivery_at_ms":s.last_delivery_at,"last_error":s.last_error})
         );
         return;
     }
@@ -233,7 +251,9 @@ fn main() {
             match geared::queue_event(&home, &input, &opts) {
                 Ok(Some(_)) => start_sync(),
                 Ok(None) => (),
-                Err(e) => eprintln!("geared: cannot queue event: {e}"),
+                Err(e) => {
+                    eprintln!("geared: cannot queue event: {e}. Event lost. Run geared doctor.")
+                }
             }
         }
         Action::Install {
@@ -295,14 +315,21 @@ fn main() {
         }
         Action::Status(output) => status(&home, output),
         Action::Doctor(output) => {
-            let checks = doctor::check(&home, &user);
+            let mut checks = doctor::check(&home, &user);
+            let loss = geared::Status::enqueue_loss(&home);
+            if let Some((code, _)) = loss {
+                checks.push((format!("Lost hook event ({code}). Check disk space and queue permissions. Remove enqueue-loss from the Geared data directory after review."), false));
+            }
             let ok = checks.iter().all(|(_, ok)| *ok);
             if output.json {
                 let rows: Vec<_> = checks
                     .iter()
                     .map(|(name, passed)| json!({"check":name,"ok":passed}))
                     .collect();
-                println!("{}", json!({"ok":ok,"checks":rows}));
+                println!(
+                    "{}",
+                    json!({"ok":ok,"checks":rows,"enqueue_loss":loss_json(loss)})
+                );
             } else {
                 for (name, passed) in checks {
                     println!("{}  {name}", if passed { "PASS" } else { "FAIL" });
@@ -329,15 +356,28 @@ fn main() {
             } else {
                 geared::retry
             };
-            let r = run(&home, &geared::SyncOptions::default())
-                .unwrap_or_else(|e| fail(&e.to_string()));
+            let (r, error) = run(&home, &geared::SyncOptions::default())
+                .and_then(|r| Ok((r, geared::Status::outstanding_error(&home)?)))
+                .unwrap_or_else(|e| {
+                    if output.json {
+                        println!("{}", json!({"ok":false,"error":"sync_failed"}));
+                    }
+                    fail(&e.to_string())
+                });
+            let ok = r.rejected == 0 && r.left == 0 && error.is_none();
             if output.json {
                 println!(
                     "{}",
-                    json!({"sent":r.sent,"rejected":r.rejected,"left":r.left})
+                    json!({"sent":r.sent,"rejected":r.rejected,"left":r.left,"ok":ok,"last_error":error})
                 );
             } else {
                 println!("sent {}, rejected {}, left {}", r.sent, r.rejected, r.left);
+                if let Some(error) = error {
+                    eprintln!("geared: undelivered events: {error}. Run geared status.");
+                }
+            }
+            if !ok {
+                std::process::exit(1);
             }
         }
         Action::Version => println!("{VERSION}"),

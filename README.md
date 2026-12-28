@@ -64,6 +64,12 @@ The client remembers the latest delivery error for each server and credential in
 - `x-geared-last-error` contains `HTTP 400` through `HTTP 599`, `network`, `timeout`, `rejected`, or `other`. The client sends no error text.
 - `x-geared-error-time` contains the time of the failed attempt in Unix milliseconds as a decimal string.
 
+Each batch reports the queue for its server and credential before the server acknowledges the batch. The pending count includes the current batch and delayed events.
+
+- `x-geared-queue-pending` counts pending events.
+- `x-geared-queue-failed` counts failed events.
+- `x-geared-queue-age-ms` gives the age of the oldest pending event in milliseconds when the event time is available.
+
 Retries include the latest error for events from this installation. A successful delivery preserves the last error and its timestamp until another failure replaces them.
 
 ### Context sizes
@@ -120,7 +126,7 @@ Run `geared help` for the command list. Run `geared help install` for installati
 - Run `geared config set server https://geared.example.com` to change the server. A server change clears the saved token. All configured agents share the destination and credentials. Install the new token before restarting the agents.
 - Run `geared completions zsh` to print a completion script. Use `bash` or `fish` for those shells.
 
-The CLI returns 2 for invalid arguments. A failed diagnostic returns 1. Check the `rejected` and `left` counts after a sync or retry.
+The CLI returns 2 for invalid arguments. A failed diagnostic returns 1. A sync or retry returns 1 if events remain pending or failed. Check `last_error`, `rejected` and `left` in the JSON output.
 
 ### Default hooks
 
@@ -158,7 +164,13 @@ Each hook saves its event in `~/.geared/events.db` and starts a temporary worker
 
 The first sync or status check imports older JSON files from `queue/` and `failed/`. The client removes each file only after the SQLite transaction commits. Failed events stay failed. A second import after a crash uses the same event IDs.
 
-The worker removes only events that the server acknowledges. It retries temporary failures with increasing delays of up to 60 seconds. Run `geared status` to see pending, delayed and failed counts and the last error. Delayed events count as pending. Use `geared retry` to resubmit delayed and rejected events after you fix the cause. Invalid files stay in the database for inspection.
+The worker removes only events that the server acknowledges. It varies the retry delay after temporary failures. The delay increases up to 60 seconds. A server can require a longer wait with `Retry-After`. This wait applies to new events and manual retries for the same destination.
+
+If a server rejects a batch with HTTP 413, the worker sends smaller batches. It keeps each event that exceeds the limit on its own in the failed queue.
+
+If a hook cannot save an event, it prints a warning. The CLI tries to record the loss in `~/.geared/enqueue-loss`. The record contains only an error code and a timestamp. A full disk can prevent this write too. Check `geared doctor` and `geared status` after you free space. Remove only the loss marker after you review it. The CLI cannot recover an event that it could not save.
+
+Run `geared status` to see pending, delayed and failed counts and the last error. Delayed events count as pending. Use `geared retry` to resubmit delayed and rejected events after you fix the cause. Invalid files stay in the database for inspection.
 
 The worker checks the configured server and token fingerprint before sending each batch. A changed credential cannot claim older events. Restore the original credentials before you retry. For explicit token overrides and legacy credentials absent from the configuration, the private database stores one credential per destination. Protect this file like `config.json` (mode 0600).
 

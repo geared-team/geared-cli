@@ -71,3 +71,37 @@ fn reinstalling_a_renamed_binary_keeps_one_hook_per_event() {
     assert_eq!(status["agents"]["Codex"], true);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn sync_distinguishes_outstanding_rejections_from_resolved_errors() {
+    let home = std::env::temp_dir().join(format!("geared-sync-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    geared::status(&home).unwrap();
+    let db = rusqlite::Connection::open(home.join("events.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO destinations VALUES(1,'http://127.0.0.1','');
+         INSERT INTO events(destination,payload,due,error) VALUES(1,'{}',NULL,'HTTP 401');
+         INSERT INTO delivery_errors VALUES(x'00','HTTP 413',1);",
+    )
+    .unwrap();
+    let sync = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_geared"))
+            .env("HOME", &home)
+            .env("GEARED_HOME", &home)
+            .args(["sync", "--json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), report)
+    };
+    let (code, report) = sync();
+    assert_eq!(code, Some(1));
+    assert_eq!(report["last_error"], "HTTP 401");
+    db.execute("DELETE FROM events", []).unwrap();
+    let (code, report) = sync();
+    assert_eq!(code, Some(0));
+    assert_eq!(report["ok"], true);
+    assert!(report["last_error"].is_null());
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}

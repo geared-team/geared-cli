@@ -1,4 +1,5 @@
 use geared::install;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 use toml_edit::{DocumentMut, Item};
@@ -144,7 +145,6 @@ fn codex_otel(path: &Path, server: &str, token: Option<&str>) -> bool {
             })
 }
 
-// Opening SQLite can create journal files or migrate the queue.
 fn queue_writable(home: &Path) -> bool {
     if !home.is_dir() || !writable_dir(home) {
         return false;
@@ -171,7 +171,37 @@ fn queue_writable(home: &Path) -> bool {
             }
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
-    })
+    }) && probe_queue(home)
+}
+
+fn probe_queue(home: &Path) -> bool {
+    let path = home.join("events.db");
+    if path.exists() {
+        return Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .and_then(|mut db| probe_write(&mut db))
+            .is_ok();
+    }
+
+    // A new installation has no queue. Test the same filesystem without creating one.
+    let scratch = home.join(format!(".doctor-{}.db", std::process::id()));
+    if fs::File::create_new(&scratch).is_err() {
+        return false;
+    }
+    let result = Connection::open(&scratch).and_then(|db| {
+        db.execute_batch("CREATE TABLE probe(value); INSERT INTO probe VALUES(zeroblob(8192))")
+    });
+    fs::remove_file(scratch).is_ok() && result.is_ok()
+}
+
+fn probe_write(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    // Force a page allocation and flush dirty pages without committing any queue data.
+    tx.execute(
+        "INSERT INTO metadata(key,value) VALUES(hex(randomblob(16)),zeroblob(8192))",
+        [],
+    )?;
+    tx.cache_flush()?;
+    tx.rollback()
 }
 
 #[cfg(unix)]
@@ -237,4 +267,24 @@ fn probe(server: &str, token: Option<&str>) -> (String, bool) {
         }
     }
     (format!("Server and authentication (HTTP {status})"), false)
+}
+
+#[test]
+fn sqlite_probe_detects_full_database_and_rolls_back() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT); PRAGMA max_page_count=3",
+    )
+    .unwrap();
+    assert_eq!(
+        probe_write(&mut db).unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    db.execute_batch("PRAGMA max_page_count=32").unwrap();
+    probe_write(&mut db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM metadata", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

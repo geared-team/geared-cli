@@ -209,3 +209,70 @@ fn codex_alone_passes_and_unrelated_hooks_do_not_count() {
         .check()
         .contains(&("No Geared hooks found".into(), false)));
 }
+
+#[test]
+fn failed_hook_keeps_previous_events_and_reports_loss_after_recovery() {
+    use std::process::{Command, Stdio};
+    let home = Home::new();
+    let dir = home.0.join(".geared");
+    let (url, worker) = server("400 Bad Request", EMPTY_BATCH, String::new());
+    home.install(&url, Some("gt_private"));
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_geared"));
+        cmd.current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("GEARED_HOME", &dir)
+            .args(args);
+        cmd
+    };
+    let opts = geared::HookOptions {
+        server: url,
+        agent: "claude_code".into(),
+        token: None,
+        team: None,
+        user_home: home.0.clone(),
+    };
+    let event = r#"{"hook_event_name":"Stop","session_id":"test"}"#;
+    let enqueue = || geared::queue_event(&dir, event, &opts).unwrap().unwrap();
+    let first = enqueue();
+    assert_eq!(geared::Status::enqueue_loss(&dir), None);
+    let db = rusqlite::Connection::open(dir.join("events.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER stop_insert BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'write failed'); END;").unwrap();
+    let mut hook = command(&["hook", "--agent", "claude_code"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(event.as_bytes())
+        .unwrap();
+    let output = hook.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Event lost"));
+    db.execute_batch("DROP TRIGGER stop_insert").unwrap();
+    assert_eq!(
+        db.query_row("SELECT id FROM events", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        first
+    );
+    enqueue();
+    let status = command(&["status", "--json"]).output().unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["queue"]["pending"], 2);
+    assert_eq!(state["enqueue_loss"]["code"], "enqueue_failed");
+    assert!(state["enqueue_loss"]["at_ms"].as_i64().unwrap() > 0);
+    let doctor = command(&["doctor", "--json"]).output().unwrap();
+    worker.join().unwrap();
+    assert_eq!(doctor.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["enqueue_loss"], state["enqueue_loss"]);
+    assert!(report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["check"] == "Queue writability" && c["ok"] == true));
+}
