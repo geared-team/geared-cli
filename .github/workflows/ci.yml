@@ -1,14 +1,27 @@
-# Checks every push and pull request: format, lints and tests.
 name: CI
 
 on:
   push:
+    tags-ignore: ["v*"] # The release workflow calls CI for these tags.
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
+  security:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+      - name: Scan locked dependencies and source secrets
+        run: python3 scripts/scan-security.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -20,3 +33,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Check the release inventory and license rules
+        run: python3 -m unittest discover -s tests -p test_sbom.py

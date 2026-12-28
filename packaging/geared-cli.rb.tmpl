@@ -28,12 +28,13 @@ class GearedCli < Formula
 
   def install
     bin.install "geared"
+    pkgshare.install Dir["*.cdx.json", "*.NOTICES.txt"]
   end
 
   def caveats
     <<~EOS
       Connect the client to your Geared server:
-        geared install --server <your Geared URL> --token <token>
+        geared install --server <your Geared URL> --token-stdin
       Then restart Claude Code.
     EOS
   end

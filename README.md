@@ -185,13 +185,33 @@ To test against a running Geared server, run `GEARED_TEST_SERVER=http://localhos
 The release workflow builds `aarch64-apple-darwin` and `x86_64-apple-darwin` on macOS, and `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with `cargo zigbuild` on a Linux runner of each CPU. It publishes the GitHub Release with these files:
 
 - `geared-<target>`: the binary. `geared update` downloads it from the release. A Geared server serves it for its install script.
-- `geared-<target>.tar.gz`: the binary, `LICENSE` and a short README, for Homebrew.
-- `checksums.txt`: the SHA-256 of each file.
-- `latest.json`: the version, and the file name and SHA-256 of each binary.
+- `<target>.cdx.json` contains the CycloneDX 1.6 software bill of materials (SBOM) and the binary hash.
+- `<target>.NOTICES.txt` contains the license notices for that target.
+- `CLI-LICENSE` is a copy of `LICENSE`.
+- `geared-<target>.tar.gz` contains the binary, `LICENSE`, a short README, the SBOM and the notices. Homebrew installs the SBOM and notices under `share/geared-cli`.
+- `latest.json` keeps the full version and the `file` and `sha256` fields for each binary. Each target also has `sbom_sha256` and `notices_sha256`. The top-level `license_sha256` covers `CLI-LICENSE`.
+- `checksums.txt` lists the SHA-256 hashes of these 18 files, including `latest.json`.
+- `checksums.txt.sigstore.json` contains the Cosign signature and verification material.
 
-Then it writes the formula from `packaging/geared-cli.rb.tmpl` and pushes it to `geared-team/homebrew-tap`. This step needs the `TAP_TOKEN` secret.
+The workflow verifies the signature before publication. Then it writes the formula from `packaging/geared-cli.rb.tmpl` and pushes it to `geared-team/homebrew-tap`. This step needs the `TAP_TOKEN` secret.
 
 A pull request that changes the build, or a manual run of the workflow, builds the 4 targets and publishes nothing.
+
+The inventory uses the locked Cargo graph for each target. It marks build dependencies and procedural macros as excluded from runtime scope. It does not inventory the Rust toolchain or the system libraries separately.
+
+### Verify a release
+
+The v0.6.1 release predates these signatures. Download all 20 release assets into an empty directory. Set `tag` to the exact release tag. Run these commands with Cosign 3 and GNU Coreutils in that directory.
+
+```sh
+: "${tag:?Set tag to a release with a signed inventory}"
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/geared-team/geared-cli/.github/workflows/release.yml@refs/tags/$tag" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt &&
+  sha256sum --strict -c checksums.txt
+```
+
+The built-in updater checks the binary hash in `latest.json`. It does not verify the Cosign signature.
 
 ## License
 
