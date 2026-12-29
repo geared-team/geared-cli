@@ -9,7 +9,7 @@
 
 mod features;
 mod queue;
-pub use queue::{retry, retry_count, status, sync, Status};
+pub use queue::{read_hook, retry, retry_count, status, sync, Status};
 pub mod install;
 pub mod transcript;
 pub mod update;

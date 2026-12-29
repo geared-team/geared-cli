@@ -5,7 +5,6 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use geared::install::{self, DEFAULT_SERVER};
 use geared::update::{self, Updated, VERSION};
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -244,10 +243,13 @@ fn main() {
         }
         Action::Hook(args) => {
             let opts = hook_target(args, &read_config(&home));
-            let mut input = String::new();
-            let _ = std::io::stdin()
-                .take(4 * 1024 * 1024)
-                .read_to_string(&mut input);
+            let input = match geared::read_hook(&home, std::io::stdin().lock()) {
+                Ok(input) => input,
+                Err(error) => {
+                    eprintln!("geared: {error}. Event lost. Run geared doctor.");
+                    return;
+                }
+            };
             match geared::queue_event(&home, &input, &opts) {
                 Ok(Some(_)) => start_sync(),
                 Ok(None) => (),
@@ -318,7 +320,12 @@ fn main() {
             let mut checks = doctor::check(&home, &user);
             let loss = geared::Status::enqueue_loss(&home);
             if let Some((code, _)) = loss {
-                checks.push((format!("Lost hook event ({code}). Check disk space and queue permissions. Remove enqueue-loss from the Geared data directory after review."), false));
+                let advice = match code {
+                    "input_too_large" => "Keep hook input at or below 4 MiB.",
+                    "input_read_failed" => "Check the hook input and its UTF-8 encoding.",
+                    _ => "Check disk space and queue permissions.",
+                };
+                checks.push((format!("Lost hook event ({code}). {advice} Remove enqueue-loss from the Geared data directory after review."), false));
             }
             let ok = checks.iter().all(|(_, ok)| *ok);
             if output.json {

@@ -208,7 +208,34 @@ fn hostname() -> Option<String> {
 const LOSS_FILE: &str = "enqueue-loss";
 const LOSS_BYTES: usize = 9;
 
-fn record_loss(home: &Path, error: &(dyn std::error::Error + 'static)) -> io::Result<()> {
+/// Read one hook without parsing a truncated prefix as a complete event.
+pub fn read_hook(home: &Path, input: impl Read) -> io::Result<String> {
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .and_then(|size| {
+            if size as u64 > MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "hook input exceeds 4 MiB",
+                ));
+            }
+            String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hook input is not UTF-8"))
+        })
+        .inspect_err(|error| {
+            let code = if error.kind() == io::ErrorKind::FileTooLarge {
+                3
+            } else {
+                4
+            };
+            save_loss(home, code);
+        })
+}
+
+fn record_loss(home: &Path, error: &(dyn std::error::Error + 'static)) {
     let full = error
         .downcast_ref::<rusqlite::Error>()
         .and_then(|e| e.sqlite_error_code())
@@ -216,8 +243,19 @@ fn record_loss(home: &Path, error: &(dyn std::error::Error + 'static)) -> io::Re
         || error
             .downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull);
+    save_loss(home, if full { 1 } else { 2 });
+}
+
+fn save_loss(home: &Path, code: u8) {
+    if write_loss(home, code).is_err() {
+        eprintln!("geared: could not save the event loss warning");
+    }
+}
+
+fn write_loss(home: &Path, code: u8) -> io::Result<()> {
+    fs::create_dir_all(home)?;
     let mut record = [0; LOSS_BYTES];
-    record[0] = if full { 1 } else { 2 };
+    record[0] = code;
     record[1..].copy_from_slice(&now().to_le_bytes());
     let path = home.join(LOSS_FILE);
     if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
@@ -243,6 +281,8 @@ impl Status {
         let code = match record[0] {
             1 => "disk_full",
             2 => "enqueue_failed",
+            3 => "input_too_large",
+            4 => "input_read_failed",
             _ => return None,
         };
         Some((code, i64::from_le_bytes(record[1..].try_into().unwrap())))
@@ -278,11 +318,7 @@ pub(super) fn enqueue(
                 let _ = file.write_all(&[0; LOSS_BYTES]);
             }
         }
-        Err(error) => {
-            if record_loss(home, error.as_ref()).is_err() {
-                eprintln!("geared: could not save the event loss warning");
-            }
-        }
+        Err(error) => record_loss(home, error.as_ref()),
     }
     result
 }

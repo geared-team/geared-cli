@@ -276,3 +276,23 @@ fn failed_hook_keeps_previous_events_and_reports_loss_after_recovery() {
         .iter()
         .any(|c| c["check"] == "Queue writability" && c["ok"] == true));
 }
+
+#[test]
+fn hook_reports_a_truncated_input_even_when_the_prefix_is_valid() {
+    let home = Home::new();
+    let dir = home.0.join(".geared");
+    let mut input = br#"{"hook_event_name":"Stop","session_id":"test"}"#.to_vec();
+    input.resize(4 * 1024 * 1024, b' ');
+    assert_eq!(
+        geared::read_hook(&dir, input.as_slice()).unwrap().len(),
+        input.len()
+    );
+    assert_eq!(geared::Status::enqueue_loss(&dir), None);
+    input.push(b' ');
+    let err = geared::read_hook(&dir, input.as_slice()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(
+        geared::Status::enqueue_loss(&dir).unwrap().0,
+        "input_too_large"
+    );
+}
